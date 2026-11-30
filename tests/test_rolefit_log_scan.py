@@ -226,3 +226,78 @@ def test_releasing_the_turns_empties_the_list_and_keeps_the_count_in_the_summary
     assert len(scan.turns) == 4 and scan.turns_found == 4
     scan.release_turns()
     assert scan.turns == [] and scan.turns_found == 4 and scan.summary()["turns"] == 4
+
+
+# ---- names that reach the terminal (review of PR 881, round 7) -----------------------------------------------------------------------
+#
+# Entries under the logs folder are named by agents and tests. The summary line prints some of those names, and a name can hold an escape
+# sequence (redraw the screen, move the cursor), a newline (a second, invented line of output) or a right-to-left override (text that reads
+# backwards). The JSON result keeps the raw name, which JSON escapes; only the printed line needs the names made printable.
+
+EVIL = ["evil\x1b[2Jscreen.jsonl", "two\nlines.jsonl", "back\rspace.jsonl", "bell\x07.jsonl", "flip‮gnp.jsonl", "nul-ish\x7f.jsonl"]
+
+
+def _only_printable(text):
+    return all(c.isprintable() for c in text)
+
+
+@pytest.mark.parametrize("raw, shown", [("plain-name.jsonl", "plain-name.jsonl"), ("a\x1bb", "a\\x1bb"), ("a\nb", "a\\x0ab"), ("a\rb", "a\\x0db"),
+                                         ("‮", "\\u202e"), (" ", "\\u2028"), ("\x7f", "\\x7f"), ("\udc80", "\\udc80"),
+                                         ("\U000e0001", "\\U000e0001"), ("emoji \U0001f600 ok", "emoji \U0001f600 ok"), ("a\\x1bb", "a\\\\x1bb"),
+                                         ("naïve-ünï.jsonl", "naïve-ünï.jsonl")])
+def test_printable_escapes_what_a_terminal_would_act_on_and_keeps_the_rest(raw, shown):
+    assert rolefit.printable(raw) == shown
+
+
+def test_printable_cuts_a_long_name_and_says_so():
+    shown = rolefit.printable("n" * 500, limit=20)
+    assert shown == "n" * 20 + "…" and _only_printable(shown)
+    assert rolefit.printable("n" * 20, limit=20) == "n" * 20, "a name at the limit is not marked as cut"
+
+
+@pytest.mark.parametrize("not_text", [None, 7, b"bytes", ["a"], {"a": 1}])
+def test_printable_gives_nothing_for_a_value_that_is_not_text(not_text):
+    assert rolefit.printable(not_text) == ""
+
+
+def test_the_summary_part_for_skipped_entries_holds_no_control_character(tmp_path):
+    write_log(tmp_path, "run-a/stages/1", [log_line(1)])
+    for name in EVIL:
+        _link(tmp_path, f"leftover/log/{name}")
+    scan = rolefit.scan_logs([tmp_path])
+    assert scan.skipped_count == len(EVIL)
+    text = scan.describe()
+    assert text and _only_printable(text) and "\n" not in text and "\x1b" not in text and "‮" not in text, repr(text)
+    assert "\\x1b" in text, "the escape is shown, so the operator can see what the name held"
+
+
+def test_the_summary_part_for_unreadable_files_and_stopped_walks_holds_no_control_character(tmp_path, monkeypatch):
+    write_log(tmp_path, "run-a/stages/1", [log_line(1)])
+    monkeypatch.setattr(rolefit, "LOG_MAX_BYTES", 1)                         # every real log file is now too large to read
+    scan = rolefit.scan_logs([tmp_path, tmp_path / "gone\x1b[31mred\nline"])
+    assert scan.unreadable_count == 1 and len(scan.stopped) == 1
+    text = scan.describe()
+    assert _only_printable(text) and "\n" not in text and "\x1b" not in text, repr(text)
+
+
+def test_an_unreadable_file_with_a_hostile_name_is_shown_escaped(tmp_path, monkeypatch):
+    path = tmp_path / "run-a" / "stages" / "1" / "log" / "evil\x1b[2J.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(log_line(1) + "\n")
+    monkeypatch.setattr(rolefit, "LOG_MAX_BYTES", 1)
+    text = rolefit.scan_logs([tmp_path]).describe()
+    assert "\x1b" not in text and "evil\\x1b[2J.jsonl" in text
+
+
+def test_the_command_prints_one_clean_line_for_a_hostile_name_and_keeps_the_raw_name_in_the_result(tmp_path, capsys):
+    write_log(tmp_path, "run-a/stages/1", [log_line(i) for i in range(1, 4)])
+    _link(tmp_path, "leftover/log/evil\x1b[2J\nFAKE LINE: role fit for fake: PASS.jsonl")
+    out = tmp_path / "result.json"
+    with FakeModel(lambda r: call("shell", command="ls")) as server:
+        rolefit.main(["--endpoint", server.endpoint, "--model", "fake", "--logs", str(tmp_path), "--out", str(out),
+                      "--turns", "3", "--repeats", "1", "--sizes", "128"])
+    printed = capsys.readouterr().out
+    assert printed.count("\n") == 1 and "\x1b" not in printed, repr(printed)       # one line, no invented second one
+    assert "skipped 1 log entry that is not a regular file" in printed
+    raw = json.loads(out.read_text())["logs"]["skipped"]
+    assert raw == ["leftover/log/evil\x1b[2J\nFAKE LINE: role fit for fake: PASS.jsonl"], "the result keeps the name as it is"

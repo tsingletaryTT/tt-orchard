@@ -33,7 +33,7 @@ What it does, in order:
 What the result says it did not read or check (issues 855, 856, 858):
 
 - The log scan (`scan_logs`) walks each logs folder through `boundedwalk.Walk` and opens regular `*.jsonl` files under a `log` folder only. A link,
-  named pipe or device with that name is skipped, counted and named (`logs.skipped_count`, the first few names); a missing folder or a walk past its
+  named pipe or device with that name is skipped, counted and named (`logs.skipped_count`, the first few names, printed with control characters escaped by `printable`); a missing folder or a walk past its
   entry or depth limit is named in `logs.stopped`. A named pipe once blocked the command for an hour.
 - A part that passed with nothing to test says so: with no failure turn replayed, `verdict.not_checked` holds `failures` and the summary line reads
   `PASS (not checked: failures)`. `--require-failure-replay` turns that into a failure.
@@ -77,6 +77,28 @@ LOG_WALK_ENTRIES = 50_000       # choice: a logs folder of many runs holds a few
 LOG_WALK_DEPTH = 12             # choice: runs/<run>/stages/<n>/log/<file> is six levels; the rest is room for a nested archive
 LOG_MAX_BYTES = 128 << 20       # choice: a run log with every full prompt reaches tens of megabytes; a file past this is reported and left unread
 SKIPPED_NAMES_SHOWN = 5         # the summary names this many skipped entries and counts the rest
+SHOWN_CHARS = 160               # choice: the most characters of one name or reason the printed summary line shows; a longer one is cut and marked
+
+
+def printable(x, limit: int = SHOWN_CHARS) -> str:
+    """`x` made safe to print on a terminal (review of PR 881, round 7). Entries under the logs folder are named by agents and tests, and a name can
+    hold an escape sequence (it redraws the screen or moves the cursor), a newline (a second, invented line of output) or a right-to-left override
+    (text that reads backwards). Every character that is not printable becomes an escape (`\\x1b`, `\\u202e`), a backslash is doubled so an escape
+    cannot be forged by typing one, and a text over `limit` characters is cut with an ellipsis. A value that is not text gives "".
+
+    Only the printed line needs this. The JSON result keeps the raw name, and JSON escapes control characters itself."""
+    if not isinstance(x, str):
+        return ""
+    out = []
+    for c in x[:limit]:
+        n = ord(c)
+        if c == "\\":
+            out.append("\\\\")
+        elif c.isprintable():
+            out.append(c)
+        else:
+            out.append(f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}")
+    return "".join(out) + ("…" if len(x) > limit else "")
 
 
 @dataclass
@@ -144,17 +166,18 @@ class LogScan:
                 "unreadable_count": self.unreadable_count, "unreadable": self.unreadable, "stopped": self.stopped}
 
     def describe(self) -> str:
-        """The part of the summary line that names what was not read (empty when everything was)."""
+        """The part of the summary line that names what was not read (empty when everything was). Every name and reason goes through `printable`:
+        the names come from the logs folder, which agents and tests write."""
         out = []
         n = self.skipped_count
         if n:
-            shown = ", ".join(self.skipped)
+            shown = ", ".join(printable(name) for name in self.skipped)
             more = f" and {n - len(self.skipped)} more" if n > len(self.skipped) else ""
             noun = "entry that is not a regular file" if n == 1 else "entries that are not regular files"
             out.append(f"skipped {n} log {noun} ({shown}{more})")
         if self.unreadable_count:
-            out.append(f"could not read {self.unreadable_count} log file(s) ({', '.join(self.unreadable)})")
-        out += [f"log scan stopped: {reason}" for reason in self.stopped]
+            out.append(f"could not read {self.unreadable_count} log file(s) ({', '.join(printable(u) for u in self.unreadable)})")
+        out += [f"log scan stopped: {printable(reason)}" for reason in self.stopped]
         return "; ".join(out)
 
 
