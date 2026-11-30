@@ -16,7 +16,7 @@ import subprocess
 
 import pytest
 
-from fake_model import FakeModel, call
+from fake_model import FakeModel, call, final
 from hostile_inputs import run_limited
 from orchard import boundedwalk, rolefit
 from test_rolefit import log_line, write_log
@@ -209,10 +209,14 @@ def test_turns_that_were_not_selected_are_not_kept_alive_while_the_replay_runs(t
         return call("shell", command="ls")
     out = tmp_path / "r.json"
     with FakeModel(script) as server:
-        rolefit.main(["--endpoint", server.endpoint, "--model", "fake", "--logs", str(tmp_path), "--out", str(out),
-                      "--turns", "2", "--repeats", "1", "--sizes", "128"])
+        code = rolefit.main(["--endpoint", server.endpoint, "--model", "fake", "--logs", str(tmp_path), "--out", str(out),
+                             "--turns", "2", "--repeats", "1", "--sizes", "128"])
+    result = json.loads(out.read_text())
+    # Review of PR 881, round 5: the run must take its intended path. With `final` not imported the canary callback raised, the canary failed and the
+    # test still passed on the checks below, so the exit code and the verdict are asserted first.
+    assert code == 0 and result["verdict"]["passed"] is True, result["canary"]
     assert len(refs) == 6 and alive_at_replay == [2], alive_at_replay          # 2 selected turns, 4 released
-    assert json.loads(out.read_text())["logs"]["turns"] == 6, "the result still reports how many turns the logs held"
+    assert result["logs"]["turns"] == 6, "the result still reports how many turns the logs held"
 
 
 def test_releasing_the_turns_empties_the_list_and_keeps_the_count_in_the_summary(tmp_path):
