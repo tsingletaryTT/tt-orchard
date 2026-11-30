@@ -1,2 +1,3 @@
 target = "0.9.211"
 summary = "rolefit reads only regular log files and reports what it skipped, says what a PASS did not check, and flags a thinking-off run that still reasons; the stage 2 task opens with what finished looks like."
+pr = 881
