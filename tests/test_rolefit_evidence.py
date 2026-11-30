@@ -214,3 +214,42 @@ def test_a_repeat_count_of_one_is_accepted(tmp_path):
     _logs(tmp_path, failures=True)
     code, res, _ = _run(tmp_path, _good, "--require-failure-replay")        # _run passes --repeats 1
     assert code == 0 and res["failures"]["replayed"][0]["repeats"] == 1
+
+
+# ------------------------------------------------------------------------------------ review of PR 881, round 2: empty think wrappers
+
+@pytest.mark.parametrize("content", ["<think>\n\n</think>\n\n42", "\n\n</think>\n\n42", "<think></think>42", "<THINK>  </THINK>42",
+                                     "<think>\n\n</think>\n\n<think>\n</think>42", "42"])
+def test_an_empty_think_wrapper_is_not_reasoning(content):
+    # A server with thinking off often still writes an empty wrapper (the repo's own evidence file holds `<think>\n\n</think>`).
+    assert rolefit.holds_reasoning({"role": "assistant", "content": content}) is False
+
+
+@pytest.mark.parametrize("message", [
+    {"content": "<think>work it out</think>42"},                           # a closed pair with text
+    {"content": "work it out</think>42"},                                  # the opening tag was in the prompt: text before a lone closing tag
+    {"content": "<think>work it out and then"},                            # an opening tag that never closes, with text after it
+    {"content": "<think>\n\n</think>\n\n<think>real</think>42"},          # an empty pair does not hide a populated one
+    {"content": "", "reasoning_content": "work it out"},                   # the reasoning field, vLLM before 0.11
+    {"content": "42", "reasoning": "work it out"},                         # the reasoning field, later vLLM
+    {"content": "", "tool_calls": [{"id": "c1"}], "reasoning_content": "hm"},
+])
+def test_populated_reasoning_is_still_detected(message):
+    assert rolefit.holds_reasoning({"role": "assistant", **message}) is True
+
+
+@pytest.mark.parametrize("message", [None, "text", 7, [], {"content": None}, {"content": 5}, {"reasoning_content": "  \n "}])
+def test_a_message_that_is_not_a_usable_chat_message_holds_no_reasoning(message):
+    assert rolefit.holds_reasoning(message) is False
+
+
+def test_a_thinking_off_run_whose_server_writes_an_empty_wrapper_is_reported_as_off(tmp_path):
+    _logs(tmp_path)
+
+    def script(request):
+        if request["messages"][0]["content"].startswith(CANARY):
+            return final("42")
+        return final("<think>\n\n</think>\n\n42")
+    _, res, _ = _run(tmp_path, script, "--thinking-off")
+    assert res["thinking_off"]["honoured"] is True and res["thinking_off"]["replies_with_reasoning"] == 0
+    assert "thinking-off" not in res["verdict"]["not_checked"]

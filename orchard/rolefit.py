@@ -38,7 +38,7 @@ What the result says it did not read or check (issues 855, 856, 858):
 - A part that passed with nothing to test says so: with no failure turn replayed, `verdict.not_checked` holds `failures` and the summary line reads
   `PASS (not checked: failures)`. `--require-failure-replay` turns that into a failure.
 - `--thinking-off` sends the Qwen switch, and `--request-extra JSON` adds fields to every request for another family (Hy4-flash takes
-  `reasoning_effort: "no_think"`). The replies are inspected afterwards: a reply that holds reasoning text means the run was not an off run, and
+  `reasoning_effort: "no_think"`). The replies are inspected afterwards: a reply that holds reasoning text (an empty `<think></think>` wrapper is not text) means the run was not an off run, and
   `thinking-off` joins `not_checked`. The result's `request` records what was sent.
 
 The endpoint must be on this machine, as with the tier config. Nothing here talks to a remote service.
@@ -47,8 +47,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -197,6 +199,10 @@ def scan_logs(dirs) -> LogScan:
             scan.stopped.append(f"{d} {exc}")
         except safeio.SafeReadError as exc:
             scan.stopped.append(f"{d}: {exc}")
+        except OSError as exc:
+            # A log removed between `entry.is_file()` and `entry.stat()` raises FileNotFoundError out of the walk, and a folder that cannot be listed
+            # raises PermissionError (review of PR 881, round 2). Only the errno name is kept: an OSError's own text can hold a path.
+            scan.stopped.append(f"{d}: the walk ended early ({errno.errorcode.get(exc.errno, 'error') if exc.errno else 'error'})")
         for _, turns in sorted(found, key=lambda item: item[0]):
             scan.turns += turns
     return scan
@@ -239,6 +245,39 @@ def classify(message: dict, finish) -> str:
     return "ok" if (message.get("content") or "").strip() else "empty"
 
 
+_THINK_PAIR = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
+_THINK_OPEN = re.compile(r"<think>", re.IGNORECASE)
+_THINK_CLOSE = re.compile(r"</think>", re.IGNORECASE)
+
+
+def holds_reasoning(message) -> bool:
+    """Does one chat reply hold reasoning text (issue 856)? True when the reasoning field (`reasoning_content`, or `reasoning` in later vLLM)
+    has text, or the content holds think tags around text. An empty wrapper is not reasoning: a server with thinking off often still writes
+    `<think>\\n\\n</think>` before the answer (review of PR 881, round 2; the repo's own evidence holds one). Three forms count:
+
+    - a closed pair with text between the tags;
+    - text before a lone closing tag (the template put the opening tag in the prompt);
+    - text after an opening tag that never closes.
+
+    Anything that is not a chat message holds none."""
+    if not isinstance(message, dict):
+        return False
+    for key in ("reasoning_content", "reasoning"):
+        if isinstance(message.get(key), str) and message[key].strip():
+            return True
+    content = message.get("content")
+    if not isinstance(content, str):
+        return False
+    if any(body.strip() for body in _THINK_PAIR.findall(content)):
+        return True
+    rest = _THINK_PAIR.sub("", content)                 # what is left once every closed pair is gone: empty pairs held no text
+    close = _THINK_CLOSE.search(rest)
+    if close and rest[:close.start()].strip():
+        return True
+    opened = _THINK_OPEN.search(rest)
+    return bool(opened and rest[opened.end():].strip())
+
+
 def _chat(endpoint: str, body: dict, http) -> dict:
     return http(endpoint.rstrip("/") + "/chat/completions", body, REQUEST_TIMEOUT_S)
 
@@ -255,7 +294,7 @@ def _one(endpoint, model, turn: Turn, temperature, http, clock, kwargs) -> dict:
         choice = data["choices"][0]
         split = served_verify.reasoning_split(data)
         row.update(verdict=classify(choice.get("message") or {}, choice.get("finish_reason")),
-                   reasoned=served_verify.classify_reasoning(data)["kind"] in ("populated", "leaking"),
+                   reasoned=holds_reasoning(choice.get("message")),
                    finish_reason=choice.get("finish_reason"),
                    completion_tokens=(data.get("usage") or {}).get("completion_tokens"), detail="",
                    reasoning_tokens=split["reasoning_tokens"] if split else None, answer_tokens=split["answer_tokens"] if split else None,

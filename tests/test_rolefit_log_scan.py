@@ -9,6 +9,7 @@ the scan reads only regular files, opens nothing else, and says what it skipped.
 A test that could hang runs in a child process with a timeout and a memory limit (tests/hostile_inputs.py, the repo's rule), so a
 regression fails the test and does not stall the suite.
 """
+import errno
 import json
 import os
 import subprocess
@@ -17,7 +18,7 @@ import pytest
 
 from fake_model import FakeModel, call
 from hostile_inputs import run_limited
-from orchard import rolefit
+from orchard import boundedwalk, rolefit
 from test_rolefit import log_line, write_log
 
 
@@ -153,3 +154,21 @@ def test_a_link_to_a_log_folder_is_read_because_the_resolved_path_names_a_log_fo
     alias = tmp_path / "alias"
     alias.symlink_to(target)
     assert len(rolefit.scan_logs([alias]).turns) == 1
+
+
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.EACCES])
+def test_an_os_error_during_the_walk_is_recorded_and_the_result_is_still_written(tmp_path, monkeypatch, code):
+    # Review of PR 881, round 2: a log removed between `entry.is_file()` and `entry.stat()` raises a raw OSError out of the walk, and the command
+    # exited without writing its result. The walk is made to raise what that race raises, after one file was read.
+    write_log(tmp_path, "run-a/stages/1", [log_line(1)])
+    real = boundedwalk.Walk
+
+    class Racy(real):
+        def __iter__(self):
+            yield from real.__iter__(self)
+            raise OSError(code, os.strerror(code), str(tmp_path / "private-name"))
+    monkeypatch.setattr(boundedwalk, "Walk", Racy)
+    scan = rolefit.scan_logs([tmp_path])
+    assert len(scan.turns) == 1 and len(scan.stopped) == 1
+    assert errno.errorcode[code] in scan.stopped[0]
+    assert "private-name" not in scan.stopped[0], "only the errno name is kept; the exception's own path text is dropped"
