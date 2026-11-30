@@ -23,9 +23,19 @@ from test_rolefit import log_line, write_log
 
 
 def _pipe(root, rel):
+    """A real named pipe. Only the test that runs in a limited child (below) uses one: a regression to blocking opens would stall a pytest process."""
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     os.mkfifo(path)
+    return path
+
+
+def _link(root, rel):
+    """A link to nothing. The scan skips it without following it, as it skips a pipe, and a regression cannot make a test block on it (review of
+    PR 881, round 3: the hostile-input rule in tests/hostile_inputs.py)."""
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(root / "does-not-exist")
     return path
 
 
@@ -59,8 +69,8 @@ def test_a_link_called_jsonl_is_skipped_and_never_followed(tmp_path):
 
 def test_only_files_named_jsonl_under_a_log_folder_count_as_skipped(tmp_path):
     write_log(tmp_path, "run-a/stages/1", [log_line(1)])
-    _pipe(tmp_path, "run-a/stages/1/notes.fifo")      # not a log name: not counted
-    _pipe(tmp_path, "run-a/other/pipe.jsonl")        # no `log` folder above it: not counted
+    _link(tmp_path, "run-a/stages/1/notes.fifo")      # not a log name: not counted
+    _link(tmp_path, "run-a/other/pipe.jsonl")        # no `log` folder above it: not counted
     scan = rolefit.scan_logs([tmp_path])
     assert len(scan.turns) == 1 and scan.skipped == []
 
@@ -68,7 +78,7 @@ def test_only_files_named_jsonl_under_a_log_folder_count_as_skipped(tmp_path):
 def test_the_skipped_list_keeps_the_count_and_only_the_first_few_names(tmp_path):
     write_log(tmp_path, "run-a/stages/1", [log_line(1)])
     for i in range(rolefit.SKIPPED_NAMES_SHOWN + 3):
-        _pipe(tmp_path, f"p{i:02d}/log/x.jsonl")
+        _link(tmp_path, f"p{i:02d}/log/x.jsonl")
     scan = rolefit.scan_logs([tmp_path])
     assert scan.skipped_count == rolefit.SKIPPED_NAMES_SHOWN + 3
     assert len(scan.skipped) == rolefit.SKIPPED_NAMES_SHOWN
@@ -99,13 +109,13 @@ def test_a_missing_logs_folder_is_reported_as_not_found(tmp_path):
 
 def test_the_command_reports_the_skip_count_in_the_result_and_on_the_summary_line(tmp_path, capsys):
     write_log(tmp_path, "run-a/stages/1", [log_line(i) for i in range(1, 4)])
-    _pipe(tmp_path, "leftover/log/pipe.jsonl")
+    _link(tmp_path, "leftover/log/link.jsonl")
     out = tmp_path / "result.json"
     with FakeModel(lambda r: call("shell", command="ls")) as server:
         rolefit.main(["--endpoint", server.endpoint, "--model", "fake", "--logs", str(tmp_path), "--out", str(out),
                       "--turns", "3", "--repeats", "1", "--sizes", "128"])
     res = json.loads(out.read_text())
-    assert res["logs"]["skipped_count"] == 1 and res["logs"]["skipped"] == ["leftover/log/pipe.jsonl"]
+    assert res["logs"]["skipped_count"] == 1 and res["logs"]["skipped"] == ["leftover/log/link.jsonl"]
     assert "skipped 1 log entry that is not a regular file" in capsys.readouterr().out
 
 

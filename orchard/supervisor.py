@@ -4928,7 +4928,9 @@ class Supervisor:
                          finished=self._finished_check(spec, phase, stage_dir))
         name = deliverable(spec, phase)
         step.deliverable_stamp = file_stamp(stage_dir / name) if name else None
-        out = step.run(system, f"{user}\n\n## From the supervisor\n{extra}" if extra else user)
+        opening, extra = port_facts.lift_opening(extra)         # a note that opens with what finished looks like goes first in the message (issue 859)
+        message = f"{user}\n\n## From the supervisor\n{extra}" if extra else user
+        out = step.run(system, f"{opening}\n\n{message}" if opening else message)
         if out.status == "error" and out.detail.startswith(runaway.REPLIES_CAPPED_MARK):
             # The coder's replies ran away across the stage (issue 458, item 4): the block names the replies as the cause.
             self._block(n, out.detail)

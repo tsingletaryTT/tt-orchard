@@ -89,3 +89,25 @@ def test_a_repair_step_is_told_to_read_the_notes_file_first(failure):
 def test_the_text_keeps_the_rule_that_the_first_version_comes_early():
     note = port_facts.prepare_note(facts=True, skeleton=True)
     assert f"Write your first version of `port_model.py` within {port_facts.FIRST_VERSION_TURNS} turns" in note
+
+
+# ------------------------------------------------------------------------------------ review of PR 881, round 3: the opening goes first
+
+def test_lift_opening_returns_the_done_paragraph_and_the_rest_of_the_note():
+    note = port_facts.prepare_note(facts=True, skeleton=True, excerpts=True)
+    opening, rest = port_facts.lift_opening(note)
+    assert opening == port_facts.done_text()
+    assert rest == note.split("\n\n", 1)[1] and port_facts.DONE_START not in rest
+
+
+def test_lift_opening_leaves_any_other_note_alone():
+    for other in ("Port repair round 1 of 3. Read the notes.", "", None):
+        assert port_facts.lift_opening(other) == (None, other)
+
+
+def test_lift_opening_of_a_note_that_is_only_the_opening_leaves_nothing_behind():
+    assert port_facts.lift_opening(port_facts.done_text()) == (port_facts.done_text(), None)
+
+
+def test_a_note_that_is_not_text_is_left_alone():
+    assert port_facts.lift_opening(7) == (None, 7)
