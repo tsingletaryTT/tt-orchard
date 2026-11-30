@@ -73,7 +73,7 @@ TOOL_NAMES = {t["function"]["name"]: t["function"]["parameters"].get("required",
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 LOG_WALK_ENTRIES = 50_000       # choice: a logs folder of many runs holds a few thousand entries; past this the scan stops and says so
 LOG_WALK_DEPTH = 12             # choice: runs/<run>/stages/<n>/log/<file> is six levels; the rest is room for a nested archive
-LOG_MAX_BYTES = 128 << 20       # choice: a run log with every full prompt reaches tens of megabytes; a file past this is reported, not read
+LOG_MAX_BYTES = 128 << 20       # choice: a run log with every full prompt reaches tens of megabytes; a file past this is reported and left unread
 SKIPPED_NAMES_SHOWN = 5         # the summary names this many skipped entries and counts the rest
 
 
@@ -159,7 +159,8 @@ def scan_logs(dirs) -> LogScan:
     scan = LogScan()
     for d in dirs:
         try:
-            root = os.path.realpath(os.fspath(d))
+            supplied = os.fsdecode(os.fspath(d))
+            root = os.path.realpath(supplied)
             is_dir = os.path.isdir(root)
         except (ValueError, OSError, TypeError):      # a NUL byte, a name past the limit, a value that is not a path: one named reason, no raise
             scan.stopped.append(f"{str(d)[:80]!r}: not a usable folder path")
@@ -167,7 +168,9 @@ def scan_logs(dirs) -> LogScan:
         if not is_dir:
             scan.stopped.append(f"{d}: not a directory")
             continue
-        root_is_log = "log" in Path(root).parts
+        # The folder is walked at its resolved path, and the name the operator gave it decides which files qualify: `--logs .../log` where `log` is
+        # a link to a folder called `archive` still names a log folder (review of PR 881). The resolved path counts too, so a link to a log folder works.
+        root_is_log = "log" in Path(supplied).parts or "log" in Path(root).parts
         found: list[tuple[tuple, list[Turn]]] = []
         walk = boundedwalk.Walk(root, LOG_WALK_ENTRIES, LOG_WALK_DEPTH)
         try:
@@ -272,6 +275,9 @@ def replay(endpoint, model, turns, *, temperature: float = 0.0, http=post_json, 
 def replay_failures(endpoint, model, fails, *, repeats: int = FAILURE_REPLAYS,
                     temperature: float = FAILURE_TEMPERATURE, http=post_json, clock=time.time,
                     chat_template_kwargs=None) -> list[dict]:
+    if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+        # With none, no request would be sent and each failure would still get a row that says it did not repeat (review of PR 881).
+        raise ValueError(f"repeats must be a whole number of 1 or more, got {repeats!r}")
     out = []
     for t in fails:
         verdicts = [_one(endpoint, model, t, temperature, http, clock, chat_template_kwargs)["verdict"]
@@ -476,11 +482,14 @@ def main(argv=None, *, http=post_json) -> int:
                         "for Hy4-flash. A field with the same name as one the request already sends (chat_template_kwargs) replaces it; "
                         "the fields the replay depends on (" + ", ".join(sorted(REQUEST_RESERVED)) + ") are refused. The result records it")
     p.add_argument("--require-failure-replay", action="store_true",
-                   help="fail the failures part when no recorded failure turn was found, instead of passing it as not checked")
+                   help="fail the failures part when no recorded failure turn was found (without it, that case passes and is listed as not checked)")
     args = p.parse_args(argv)
     if urlparse(args.endpoint).hostname not in LOCAL_HOSTS:
         print("refused: the endpoint must be local (127.0.0.1 or localhost); this test sends recorded "
               "prompts and talks to nothing remote", file=sys.stderr)
+        return 2
+    if args.repeats < 1:
+        print(f"refused: --repeats must be 1 or more, got {args.repeats}; with none, no failure turn would be replayed", file=sys.stderr)
         return 2
     extra, problem = parse_request_extra(args.request_extra)
     if problem:

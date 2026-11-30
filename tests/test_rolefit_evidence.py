@@ -186,3 +186,31 @@ def test_a_thinking_off_run_with_no_reply_to_read_says_it_could_not_check(tmp_pa
     assert res["thinking_off"]["honoured"] is None and res["thinking_off"]["replies"] == 0
     assert "thinking-off" in res["verdict"]["not_checked"]
     assert "thinking-off could not be checked: no reply was read" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------------------------------ review of PR 881: repeats below one
+
+@pytest.mark.parametrize("count", ["0", "-1"])
+def test_a_repeat_count_below_one_is_refused_before_any_request_is_sent(tmp_path, capsys, count):
+    # With zero repeats replay_failures sent nothing and still returned a row per failure, so `not_checked` was False and
+    # --require-failure-replay could pass on no evidence.
+    _logs(tmp_path, failures=True)
+    out = tmp_path / "r.json"
+    with FakeModel(_good) as server:
+        code = rolefit.main(["--endpoint", server.endpoint, "--model", "fake", "--logs", str(tmp_path / "logs"), "--out", str(out),
+                             "--repeats", count, "--require-failure-replay"])
+        assert server.requests == []
+    assert code == 2 and "--repeats" in capsys.readouterr().err and not out.exists()
+
+
+@pytest.mark.parametrize("count", [0, -3])
+def test_replay_failures_refuses_a_repeat_count_below_one_for_library_callers_too(count):
+    turn = rolefit.Turn("s", 1, [], {}, "length", 0, "truncated")
+    with pytest.raises(ValueError, match="repeats"):
+        rolefit.replay_failures("http://127.0.0.1:9/v1", "m", [turn], repeats=count)
+
+
+def test_a_repeat_count_of_one_is_accepted(tmp_path):
+    _logs(tmp_path, failures=True)
+    code, res, _ = _run(tmp_path, _good, "--require-failure-replay")        # _run passes --repeats 1
+    assert code == 0 and res["failures"]["replayed"][0]["repeats"] == 1

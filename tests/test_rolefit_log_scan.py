@@ -121,3 +121,35 @@ def test_a_folder_that_is_not_a_usable_path_is_reported_and_never_raises(bad):
     # Checklist item 1: a NUL byte, a name past the limit and a value that is not a path each become one named reason.
     scan = rolefit.scan_logs([bad])
     assert scan.turns == [] and len(scan.stopped) == 1
+
+
+def test_a_log_folder_that_is_a_link_keeps_the_name_the_operator_gave_it(tmp_path):
+    # Review of PR 881: `--logs .../log` where `log` links to a folder called `archive`. The resolved path has no `log` part, and the files in it were
+    # ignored with no skipped or stopped reason. The operator-supplied name decides which files qualify; the resolved path is what is walked.
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "run-00001.jsonl").write_text(log_line(1) + "\n")
+    link = tmp_path / "log"
+    link.symlink_to(archive)
+    scan = rolefit.scan_logs([link])
+    assert len(scan.turns) == 1 and scan.files_read == 1
+
+
+def test_a_link_to_a_folder_with_no_log_name_anywhere_still_finds_nothing_and_says_nothing_is_wrong(tmp_path):
+    # The rule itself is unchanged: with no `log` part in the supplied or the resolved path, a loose .jsonl is not a run log.
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "run-00001.jsonl").write_text(log_line(1) + "\n")
+    link = tmp_path / "alias"
+    link.symlink_to(archive)
+    assert rolefit.scan_logs([link]).turns == []
+
+
+def test_a_link_to_a_log_folder_is_read_because_the_resolved_path_names_a_log_folder(tmp_path):
+    # The other half of the rule: the supplied name (`alias`) has no `log` part, and the folder it resolves to does.
+    target = tmp_path / "run" / "stages" / "2" / "log"
+    target.mkdir(parents=True)
+    (target / "run-00001.jsonl").write_text(log_line(1) + "\n")
+    alias = tmp_path / "alias"
+    alias.symlink_to(target)
+    assert len(rolefit.scan_logs([alias]).turns) == 1

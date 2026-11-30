@@ -1543,7 +1543,7 @@ and records prefill and decode speed at 8K and 32K prompt tokens. That speed com
 python3 -m orchard.rolefit --endpoint http://127.0.0.1:8001/v1 --model <MODEL> --logs <RUNS_DIR> --out result.json
 ```
 
-Options: `--turns` (default 50), `--repeats` (default 5), `--sizes` (default `8192,32768`),
+Options: `--turns` (default 50), `--repeats` (default 5; 1 or more, because with none no failure turn would be replayed), `--sizes` (default `8192,32768`),
 `--thinking-off` (sends `enable_thinking=false`, as the loop does for the Qwen3.8 coder; that switch belongs to Qwen chat
 templates), `--request-extra JSON` (fields added to every chat request, for example `'{"reasoning_effort": "no_think"}'` for
 Hy4-flash; the fields the replay depends on are refused) and `--require-failure-replay` (fail when no recorded failure turn
