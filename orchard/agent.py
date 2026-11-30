@@ -75,7 +75,7 @@ from pathlib import Path
 
 from orchard import boundedwalk, runaway, safeio
 from orchard.canary import CanaryError, post_json
-from orchard.port_facts import is_write_deadline_hint
+from orchard.port_facts import NOTES_NAME, is_write_deadline_hint
 from orchard.port_guard import PORT_GUARD_DEPTH, PORT_GUARD_ENTRIES, PORT_GUARD_FILES, PortGuard  # noqa: F401  (names stay importable from here)
 from orchard.defaults import (AGENT_MAX_TOKENS, AGENT_MAX_TURNS, AGENT_REQUEST_TIMEOUT_S,
                               AGENT_THINKING, AGENT_TOOL_DEDUPE, DEDUPE_HINT_PREFIX, DEDUPE_LISTED_CALLS, DEDUPE_MAX_RECORDS,
@@ -601,6 +601,10 @@ class Tools:
         # command, False when the command ran the `edit` stage tool and changed nothing (the tool refused), None otherwise. The text of the
         # output is not evidence; the files are. The agent loop puts it in the call's tool_result event, which the watchdog reads.
         self.last_shell_wrote: bool | None = None
+        # Whether the last write_file call wrote the stage directory's own notes file (port_facts.NOTES_NAME, issue 859). The model's list of what
+        # is done and what is left says nothing about progress on the files the step is for, so the watchdog does not count it as a write
+        # (review of PR 881, round 6). Set on every write_file call, False for a refused or failed one.
+        self.last_write_notes: bool = False
         # <run>/tt-metal-scratch, offered only to stages 2 to 4 of a stock-runtime run (orchard.stages.scratch_stage): a copy of the
         # host tt-metal tree's models/ that those stages may change. write_file reaches it by a path that starts with its name.
         self.scratch = Path(scratch) if scratch is not None else None
@@ -855,6 +859,7 @@ class Tools:
         return answer
 
     def write_file(self, path, content) -> str:
+        self.last_write_notes = False
         if not isinstance(path, str) or not path.strip():
             return ("error: write_file needs a path (a file in your stage directory, such as handoff.json) "
                     "and the content")
@@ -885,6 +890,7 @@ class Tools:
                     self.rewrite_calls.append([rel, self._turn, old_lines, len(content)])
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
+        self.last_write_notes = p == Path(os.path.realpath(self.stage_dir)) / NOTES_NAME      # `target` resolved links, so `p` is the real path
         return f"wrote {len(content)} characters to {rel}"
 
 
@@ -1388,8 +1394,10 @@ class AgentStep:
                 # 867)? None for other tools, and for a shell call that changed none.
                 wrote = (result.startswith("wrote ") if name == "write_file"
                          else getattr(self.tools, "last_shell_wrote", None) if name == "shell" else None)
+                # notes: the write was to the stage's own notes file, which the watchdog does not count as progress (Tools.last_write_notes).
+                notes = bool(wrote) and name == "write_file" and getattr(self.tools, "last_write_notes", False) is True
                 self._event("tool_result", tool=name, output_hash=sha(result),
-                            wrote=wrote,
+                            wrote=wrote, notes=notes,
                             **({"deduped": True, "name": str(note.get("target"))[:200]} if note else {}))
                 self._record_new_evidence()
                 repeated = repeated or (name == "write_file" and result.startswith("unchanged:"))

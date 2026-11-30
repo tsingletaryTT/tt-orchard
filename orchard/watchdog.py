@@ -51,6 +51,10 @@ class Event:
     # refused or failed, None when the source does not say (transcripts, or a tool that does not
     # write files). AgentStep sets it for its write_file tool.
     wrote: bool | None = None
+    # On a tool_result: True when the write was to the stage directory's own notes file (port_facts.NOTES_NAME). That file is the model's list of
+    # what is done and what is left. It says nothing about progress on the files the step is for, so NoFileWritten and FirstWriteDeadline do not
+    # count it as a write (review of PR 881, round 6). False for every other event.
+    notes: bool = False
     # The agent step's model turn that produced this event: its response, the tool calls and
     # results that follow, and any evidence file they wrote. It counts up through a step and its
     # continuation. None when the source does not number turns (transcripts).
@@ -489,7 +493,7 @@ class NoFileWritten:
 
     A write is a tool_result with wrote=True, a tool_result from a tool in WRITE_TOOLS whose
     source does not say (wrote=None), or a new evidence file. A refused write_file (wrote=False)
-    is not a write. The detector fires once and then stays quiet until the agent writes a file,
+    is not a write, and neither is a write to the stage directory's own notes file (Event.notes). The detector fires once and then stays quiet until the agent writes a file,
     which starts a new count. The finding is nudge level and carries its own nudge text.
     """
     name = "no_file_written"
@@ -505,7 +509,7 @@ class NoFileWritten:
     def _is_write(ev: Event) -> bool:
         if ev.kind == "evidence":
             return True
-        if ev.kind != "tool_result":
+        if ev.kind != "tool_result" or ev.notes:
             return False
         return ev.wrote is True or (ev.wrote is None and ev.tool in WRITE_TOOLS)
 
