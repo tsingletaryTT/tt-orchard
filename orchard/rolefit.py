@@ -30,12 +30,25 @@ What it does, in order:
    of a model that reasons (reported by the server, or estimated from the share of reasoning characters, and the
    result says which), with the distribution and the cap those counts support. Recorded, with no bar.
 
+What the result says it did not read or check (issues 855, 856, 858):
+
+- The log scan (`scan_logs`) walks each logs folder through `boundedwalk.Walk` and opens regular `*.jsonl` files under a `log` folder only. A link,
+  named pipe or device with that name is skipped, counted and named (`logs.skipped_count`, the first few names); a missing folder or a walk past its
+  entry or depth limit is named in `logs.stopped`. A named pipe once blocked the command for an hour.
+- A part that passed with nothing to test says so: with no failure turn replayed, `verdict.not_checked` holds `failures` and the summary line reads
+  `PASS (not checked: failures)`. `--require-failure-replay` turns that into a failure.
+- `--thinking-off` sends the Qwen switch, and `--request-extra JSON` adds fields to every request for another family (Hy4-flash takes
+  `reasoning_effort: "no_think"`). The replies are inspected afterwards: a reply that holds reasoning text means the run was not an off run, and
+  `thinking-off` joins `not_checked`. The result's `request` records what was sent.
+
 The endpoint must be on this machine, as with the tier config. Nothing here talks to a remote service.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import sys
 import time
 import uuid
@@ -43,7 +56,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from orchard import defaults, served_chat, served_verify
+from orchard import boundedwalk, defaults, safeio, served_chat, served_verify
 from orchard.agent import TOOL_SCHEMAS
 from orchard.canary import post_json
 
@@ -58,6 +71,10 @@ REQUEST_TIMEOUT_S = 900.0
 CANARY_PROMPT = "What is 7 times 6? Reply with only the number."
 TOOL_NAMES = {t["function"]["name"]: t["function"]["parameters"].get("required", []) for t in TOOL_SCHEMAS}
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+LOG_WALK_ENTRIES = 50_000       # choice: a logs folder of many runs holds a few thousand entries; past this the scan stops and says so
+LOG_WALK_DEPTH = 12             # choice: runs/<run>/stages/<n>/log/<file> is six levels; the rest is room for a nested archive
+LOG_MAX_BYTES = 128 << 20       # choice: a run log with every full prompt reaches tens of megabytes; a file past this is reported, not read
+SKIPPED_NAMES_SHOWN = 5         # the summary names this many skipped entries and counts the rest
 
 
 @dataclass
@@ -79,13 +96,10 @@ def _recorded_failure(reply: dict, finish) -> str | None:
     return None
 
 
-def _read_log(path: Path, root: Path) -> list[Turn]:
+def _turns_from_text(text: str, source: str) -> list[Turn]:
+    """The replayable turns of one run log (a line that is not a JSON turn record is skipped)."""
     turns = []
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return turns
-    for line in lines:
+    for line in text.splitlines():
         try:
             row = json.loads(line)
         except ValueError:
@@ -94,37 +108,110 @@ def _read_log(path: Path, root: Path) -> list[Turn]:
                 or not isinstance(row.get("received"), dict) or not isinstance(row.get("turn"), int):
             continue
         chars = sum(len(str(m.get("content") or "")) for m in row["sent"] if isinstance(m, dict))
-        try:
-            source = str(path.relative_to(root))
-        except ValueError:
-            source = str(path)
         turns.append(Turn(source, row["turn"], row["sent"], row["received"], row.get("finish_reason"), chars,
                           _recorded_failure(row["received"], row.get("finish_reason"))))
     return turns
 
 
-def _all_turns(dirs) -> list[Turn]:
-    out = []
+@dataclass
+class LogScan:
+    """What a scan of the logs folders found, and what it did not read (issue 855).
+
+    `turns` are the replayable turns in a fixed order. `skipped` names the first few entries called `*.jsonl` under a log folder that were
+    a link, a named pipe, a device or a socket, and `skipped_count` counts all of them: none is opened. `unreadable` names the regular
+    files that could not be read (too large, changed while read, no permission). `stopped` holds a reason for each folder whose walk ended
+    early (missing, or past the entry or depth limit), so a reader can tell "no logs found" from "the walk did not finish"."""
+    turns: list = field(default_factory=list)
+    files_read: int = 0
+    skipped: list = field(default_factory=list)
+    skipped_count: int = 0
+    unreadable: list = field(default_factory=list)
+    unreadable_count: int = 0
+    stopped: list = field(default_factory=list)
+
+    def summary(self) -> dict:
+        return {"files_read": self.files_read, "turns": len(self.turns), "skipped_count": self.skipped_count, "skipped": self.skipped,
+                "unreadable_count": self.unreadable_count, "unreadable": self.unreadable, "stopped": self.stopped}
+
+    def describe(self) -> str:
+        """The part of the summary line that names what was not read (empty when everything was)."""
+        out = []
+        n = self.skipped_count
+        if n:
+            shown = ", ".join(self.skipped)
+            more = f" and {n - len(self.skipped)} more" if n > len(self.skipped) else ""
+            noun = "entry that is not a regular file" if n == 1 else "entries that are not regular files"
+            out.append(f"skipped {n} log {noun} ({shown}{more})")
+        if self.unreadable_count:
+            out.append(f"could not read {self.unreadable_count} log file(s) ({', '.join(self.unreadable)})")
+        out += [f"log scan stopped: {reason}" for reason in self.stopped]
+        return "; ".join(out)
+
+
+def scan_logs(dirs) -> LogScan:
+    """Read the replayable turns under each folder in `dirs`, reading regular files only.
+
+    A named pipe called `x.jsonl` blocks any open for reading until a writer appears, and a link or device may point anywhere, so the
+    folder is walked through `boundedwalk.Walk` (descriptors, no link followed, bounded entries and depth). Only a regular file named
+    `*.jsonl` with a `log` folder above it (or a folder given as `.../log` itself) is opened; any other entry of that name is counted in
+    `skipped` and never opened. The folder the operator names may itself be a link: it is resolved first, because the operator chose
+    it. What lies below it was written by agents and tests."""
+    scan = LogScan()
     for d in dirs:
-        root = Path(d)
-        if root.is_dir():
-            for p in sorted(root.rglob("*.jsonl")):
-                if "log" in p.parts:
-                    out += _read_log(p, root)
-    return out
+        try:
+            root = os.path.realpath(os.fspath(d))
+            is_dir = os.path.isdir(root)
+        except (ValueError, OSError, TypeError):      # a NUL byte, a name past the limit, a value that is not a path: one named reason, no raise
+            scan.stopped.append(f"{str(d)[:80]!r}: not a usable folder path")
+            continue
+        if not is_dir:
+            scan.stopped.append(f"{d}: not a directory")
+            continue
+        root_is_log = "log" in Path(root).parts
+        found: list[tuple[tuple, list[Turn]]] = []
+        walk = boundedwalk.Walk(root, LOG_WALK_ENTRIES, LOG_WALK_DEPTH)
+        try:
+            with contextlib.closing(iter(walk)) as entries:
+                for parts, kind, identity in entries:
+                    if not parts[-1].endswith(".jsonl") or not (root_is_log or "log" in parts[:-1]):
+                        continue
+                    name = "/".join(parts)
+                    if kind != "file":
+                        scan.skipped_count += 1
+                        if len(scan.skipped) < SKIPPED_NAMES_SHOWN:
+                            scan.skipped.append(name)
+                        continue
+                    try:
+                        text = walk.read(parts, identity, LOG_MAX_BYTES).decode("utf-8", errors="replace")
+                    except safeio.SafeReadError as exc:
+                        scan.unreadable_count += 1
+                        if len(scan.unreadable) < SKIPPED_NAMES_SHOWN:
+                            scan.unreadable.append(f"{name}: {exc}")
+                        continue
+                    scan.files_read += 1
+                    found.append((parts, _turns_from_text(text, name)))
+        except boundedwalk.Limit as exc:
+            scan.stopped.append(f"{d} {exc}")
+        except safeio.SafeReadError as exc:
+            scan.stopped.append(f"{d}: {exc}")
+        for _, turns in sorted(found, key=lambda item: item[0]):
+            scan.turns += turns
+    return scan
 
 
-def collect_turns(dirs, *, limit: int = 50, max_prompt_chars: int = MAX_PROMPT_CHARS) -> list[Turn]:
-    """Turns that worked in a live run, spread evenly across the logs, the same selection every time."""
-    good = [t for t in _all_turns(dirs) if t.recorded_failure is None and t.prompt_chars <= max_prompt_chars]
+def collect_turns(dirs, *, limit: int = 50, max_prompt_chars: int = MAX_PROMPT_CHARS, scan: LogScan | None = None) -> list[Turn]:
+    """Turns that worked in a live run, spread evenly across the logs, the same selection every time. `scan` reuses a scan already made."""
+    scan = scan_logs(dirs) if scan is None else scan
+    good = [t for t in scan.turns if t.recorded_failure is None and t.prompt_chars <= max_prompt_chars]
     if len(good) <= limit:
         return good
     return [good[int(i * len(good) / limit)] for i in range(limit)]
 
 
-def collect_failures(dirs, *, limit: int = MAX_FAILURE_TURNS, max_prompt_chars: int = MAX_PROMPT_CHARS) -> list[Turn]:
-    """Recorded turns that failed live: cut off at max_tokens, or empty with no tool call."""
-    bad = [t for t in _all_turns(dirs) if t.recorded_failure and t.prompt_chars <= max_prompt_chars]
+def collect_failures(dirs, *, limit: int = MAX_FAILURE_TURNS, max_prompt_chars: int = MAX_PROMPT_CHARS, scan: LogScan | None = None) -> list[Turn]:
+    """Recorded turns that failed live: cut off at max_tokens, or empty with no tool call. `scan` reuses a scan already made."""
+    scan = scan_logs(dirs) if scan is None else scan
+    bad = [t for t in scan.turns if t.recorded_failure and t.prompt_chars <= max_prompt_chars]
     return bad[:limit]
 
 
@@ -165,13 +252,14 @@ def _one(endpoint, model, turn: Turn, temperature, http, clock, kwargs) -> dict:
         choice = data["choices"][0]
         split = served_verify.reasoning_split(data)
         row.update(verdict=classify(choice.get("message") or {}, choice.get("finish_reason")),
+                   reasoned=served_verify.classify_reasoning(data)["kind"] in ("populated", "leaking"),
                    finish_reason=choice.get("finish_reason"),
                    completion_tokens=(data.get("usage") or {}).get("completion_tokens"), detail="",
                    reasoning_tokens=split["reasoning_tokens"] if split else None, answer_tokens=split["answer_tokens"] if split else None,
                    token_basis=split["basis"] if split else None)
     except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
         row.update(verdict="error", finish_reason=None, completion_tokens=None, detail=f"{type(exc).__name__}: {exc}",
-                   reasoning_tokens=None, answer_tokens=None, token_basis=None)
+                   reasoned=None, reasoning_tokens=None, answer_tokens=None, token_basis=None)
     row["seconds"] = round(max(clock() - start, 0.0), 3)
     return row
 
@@ -203,15 +291,40 @@ def judge_format(results: list[dict], bar: float = FORMAT_BAR) -> dict:
             "bar": bar, "by_verdict": by}
 
 
-def judge_failures(replayed: list[dict]) -> dict:
-    note = ("every recorded failure turn was replayed and none repeated" if replayed
-            else "no recorded failure turns were found in the logs, so nothing was replayed")
-    return {"passed": all(r["failed_again"] == 0 for r in replayed), "replayed": replayed, "note": note}
+def judge_failures(replayed: list[dict], *, require: bool = False) -> dict:
+    """The failure-replay part. With nothing replayed, `passed` stays True (a model with no recorded failures is a real case) and
+    `not_checked` is True, so a reader can tell "no failures found" from "no failures looked for" (issue 858). With `require`, nothing
+    replayed fails the part."""
+    unchecked = not replayed
+    if not unchecked:
+        note = "every recorded failure turn was replayed and none repeated"
+    elif require:
+        note = "no recorded failure turns were found in the logs, so nothing was replayed; --require-failure-replay makes that a failure"
+    else:
+        note = "no recorded failure turns were found in the logs, so nothing was replayed"
+    return {"passed": all(r["failed_again"] == 0 for r in replayed) and not (require and unchecked),
+            "replayed": replayed, "note": note, "not_checked": unchecked}
+
+
+def thinking_off_check(asked: bool, replayed: list[dict]) -> dict:
+    """Did a run that asked for thinking off get it (issue 856)? The Qwen switch (`enable_thinking: false`) is ignored by other model
+    families, and a server that ignores it keeps reasoning, so the run was not an off run. `honoured` is True when no replayed reply holds
+    reasoning text, False when one does, and None when the run did not ask or no reply could be read."""
+    rows = [r for r in replayed if r.get("verdict") != "error"]
+    with_reasoning = sum(1 for r in rows if r.get("reasoned"))
+    honoured = (with_reasoning == 0) if (asked and rows) else None
+    return {"asked": asked, "honoured": honoured, "replies": len(rows), "replies_with_reasoning": with_reasoning}
 
 
 def verdict(parts: dict) -> dict:
+    """passed and failed as before, plus `not_checked`: the parts that passed on no evidence (nothing replayed) and a thinking-off run
+    that was not an off run. A name in `not_checked` does not change `passed`."""
     failed = [name for name in ("canary", "format", "failures") if not parts[name]["passed"]]
-    return {"passed": not failed, "failed": failed}
+    not_checked = [name for name in ("failures",) if parts[name].get("not_checked")]
+    off = parts.get("thinking_off") or {}
+    if off.get("asked") and off.get("honoured") is not True:
+        not_checked.append("thinking-off")
+    return {"passed": not failed, "failed": failed, "not_checked": not_checked}
 
 
 def throughput(endpoint, model, *, sizes=(8192, 32768), out_tokens: int = 256, http=post_json,
@@ -314,6 +427,37 @@ def _canary(endpoint, model, http, kwargs) -> dict:
     return {"passed": "42" in text, "answer": text.strip()[:200]}
 
 
+REQUEST_RESERVED = frozenset({"model", "messages", "tools", "stream", "max_tokens", "temperature"})
+
+
+def parse_request_extra(text: str | None) -> tuple[dict | None, str | None]:
+    """The `--request-extra` object, or (None, the reason it is refused). Absent text is (None, None). The fields the replay depends on
+    are refused, so an extra field cannot change what is replayed or how much of the reply is read."""
+    if text is None:
+        return None, None
+    try:
+        doc = json.loads(text)
+    except ValueError as exc:
+        return None, f"is not JSON ({exc})"
+    if not isinstance(doc, dict) or not doc:
+        return None, "must be a non-empty JSON object, for example '{\"reasoning_effort\": \"no_think\"}'"
+    clash = sorted(REQUEST_RESERVED & set(doc))
+    if clash:
+        return None, f"may not set {', '.join(clash)}: the replay sets those itself"
+    return doc, None
+
+
+def _with_extra(http, extra: dict | None):
+    """`http` with the extra fields added to the body of every request. Every request of the run goes through it (canary, replays,
+    failure replays, throughput, prefix reuse)."""
+    if not extra:
+        return http
+
+    def send(url, body, *rest, **kw):
+        return http(url, {**body, **extra}, *rest, **kw)
+    return send
+
+
 def main(argv=None, *, http=post_json) -> int:
     p = argparse.ArgumentParser(prog="python3 -m orchard.rolefit", description=__doc__.split("\n\n")[0])
     p.add_argument("--endpoint", required=True, help="a local OpenAI-style endpoint, with /v1")
@@ -324,20 +468,37 @@ def main(argv=None, *, http=post_json) -> int:
     p.add_argument("--repeats", type=int, default=FAILURE_REPLAYS)
     p.add_argument("--sizes", default="8192,32768", help="prompt sizes in tokens for the speed measurement")
     p.add_argument("--thinking-off", action="store_true",
-                   help="send enable_thinking=false, as the loop does for the Qwen3.8 coder")
+                   help="ask for thinking off: send enable_thinking=false, as the loop does for the Qwen3.8 coder. That switch belongs to "
+                        "Qwen chat templates; add --request-extra for another family. The replies are checked afterwards, and the result "
+                        "says when the server kept reasoning")
+    p.add_argument("--request-extra", metavar="JSON",
+                   help="a JSON object whose fields are added to every chat request, for example '{\"reasoning_effort\": \"no_think\"}' "
+                        "for Hy4-flash. A field with the same name as one the request already sends (chat_template_kwargs) replaces it; "
+                        "the fields the replay depends on (" + ", ".join(sorted(REQUEST_RESERVED)) + ") are refused. The result records it")
+    p.add_argument("--require-failure-replay", action="store_true",
+                   help="fail the failures part when no recorded failure turn was found, instead of passing it as not checked")
     args = p.parse_args(argv)
     if urlparse(args.endpoint).hostname not in LOCAL_HOSTS:
         print("refused: the endpoint must be local (127.0.0.1 or localhost); this test sends recorded "
               "prompts and talks to nothing remote", file=sys.stderr)
         return 2
+    extra, problem = parse_request_extra(args.request_extra)
+    if problem:
+        print(f"refused: --request-extra {problem}", file=sys.stderr)
+        return 2
+    http = _with_extra(http, extra)
     kwargs = {"enable_thinking": False} if args.thinking_off else None
-    turns = collect_turns(args.logs, limit=args.turns)
-    fails = collect_failures(args.logs)
-    parts = {"canary": _canary(args.endpoint, args.model, http, kwargs)}
+    scan = scan_logs(args.logs)
+    turns = collect_turns(args.logs, limit=args.turns, scan=scan)
+    fails = collect_failures(args.logs, scan=scan)
+    parts = {"canary": _canary(args.endpoint, args.model, http, kwargs), "logs": scan.summary()}
     replayed = replay(args.endpoint, args.model, turns, http=http, chat_template_kwargs=kwargs)
     parts["format"] = {**judge_format(replayed), "sources": sorted({t.source for t in turns})}
     parts["failures"] = judge_failures(replay_failures(args.endpoint, args.model, fails, repeats=args.repeats,
-                                                       http=http, chat_template_kwargs=kwargs))
+                                                       http=http, chat_template_kwargs=kwargs),
+                                       require=args.require_failure_replay)
+    parts["request"] = {"thinking_off": args.thinking_off, "chat_template_kwargs": kwargs, "request_extra": extra}
+    parts["thinking_off"] = thinking_off_check(args.thinking_off, replayed)
     parts["throughput"] = throughput(args.endpoint, args.model, sizes=tuple(int(s) for s in args.sizes.split(",")),
                                      http=http, chat_template_kwargs=kwargs)
     parts["prefix_reuse"] = prefix_reuse(args.endpoint, args.model, http=http, chat_template_kwargs=kwargs)
@@ -346,9 +507,19 @@ def main(argv=None, *, http=post_json) -> int:
               "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **parts, "verdict": verdict(parts)}
     Path(args.out).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     v = result["verdict"]
-    print(f"role fit for {args.model}: {'PASS' if v['passed'] else 'FAIL ' + ', '.join(v['failed'])}; format "
+    status = "PASS" if v["passed"] else "FAIL " + ", ".join(v["failed"])
+    if v["not_checked"]:
+        status += f" (not checked: {', '.join(v['not_checked'])})"
+    notes = [scan.describe()] if scan.describe() else []
+    off = parts["thinking_off"]
+    if off["asked"] and off["honoured"] is False:
+        notes.append(f"thinking-off not honoured: {off['replies_with_reasoning']} of {off['replies']} replies still hold reasoning")
+    elif off["asked"] and off["honoured"] is None:
+        notes.append("thinking-off could not be checked: no reply was read")
+    print(f"role fit for {args.model}: {status}; format "
           f"{parts['format']['ok']}/{parts['format']['n']}; failure turns replayed "
-          f"{len(parts['failures']['replayed'])}; decode tok/s {parts['throughput']['decode_tok_s']}")
+          f"{len(parts['failures']['replayed'])}; decode tok/s {parts['throughput']['decode_tok_s']}"
+          + "".join(f"; {n}" for n in notes))
     return 0 if v["passed"] else 1
 
 

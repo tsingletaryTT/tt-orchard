@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+"""How rolefit finds and reads the run logs (issue 855).
+
+`python3 -m orchard.rolefit --logs DIR` once hung for over an hour because a named pipe called `pipe.jsonl` stood inside the logs
+folder: opening a pipe for reading blocks until something opens the other end. The logs folder holds files that agents and tests wrote, so
+the scan reads only regular files, opens nothing else, and says what it skipped.
+
+A test that could hang runs in a child process with a timeout and a memory limit (tests/hostile_inputs.py, the repo's rule), so a
+regression fails the test and does not stall the suite.
+"""
+import json
+import os
+import subprocess
+
+import pytest
+
+from fake_model import FakeModel, call
+from hostile_inputs import run_limited
+from orchard import rolefit
+from test_rolefit import log_line, write_log
+
+
+def _pipe(root, rel):
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(path)
+    return path
+
+
+def test_a_named_pipe_called_jsonl_is_skipped_and_counted_and_the_scan_finishes(tmp_path):
+    write_log(tmp_path, "run-a/stages/1", [log_line(1), log_line(2)])
+    _pipe(tmp_path, "leftover/log/pipe.jsonl")
+    code = (f"import json\nfrom orchard import rolefit\n"
+            f"scan = rolefit.scan_logs([{str(tmp_path)!r}])\n"
+            f"print(json.dumps({{'turns': len(scan.turns), 'skipped': scan.skipped}}))\n")
+    try:
+        done = run_limited(code, timeout=20)
+    except subprocess.TimeoutExpired:
+        pytest.fail("the scan blocked on a named pipe")
+    assert done.returncode == 0, done.stderr
+    seen = json.loads(done.stdout)
+    assert seen["turns"] == 2
+    assert seen["skipped"] == ["leftover/log/pipe.jsonl"]
+
+
+def test_a_link_called_jsonl_is_skipped_and_never_followed(tmp_path):
+    real = write_log(tmp_path / "elsewhere", "run-z/stages/1", [log_line(1)])   # outside the scanned folder
+    logs = tmp_path / "logs"
+    write_log(logs, "run-a/stages/1", [log_line(1)])
+    link = logs / "run-b" / "log" / "run-00001.jsonl"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(real)
+    scan = rolefit.scan_logs([logs])
+    assert len(scan.turns) == 1, "only the regular file was read"
+    assert scan.skipped == ["run-b/log/run-00001.jsonl"]
+
+
+def test_only_files_named_jsonl_under_a_log_folder_count_as_skipped(tmp_path):
+    write_log(tmp_path, "run-a/stages/1", [log_line(1)])
+    _pipe(tmp_path, "run-a/stages/1/notes.fifo")      # not a log name: not counted
+    _pipe(tmp_path, "run-a/other/pipe.jsonl")        # no `log` folder above it: not counted
+    scan = rolefit.scan_logs([tmp_path])
+    assert len(scan.turns) == 1 and scan.skipped == []
+
+
+def test_the_skipped_list_keeps_the_count_and_only_the_first_few_names(tmp_path):
+    write_log(tmp_path, "run-a/stages/1", [log_line(1)])
+    for i in range(rolefit.SKIPPED_NAMES_SHOWN + 3):
+        _pipe(tmp_path, f"p{i:02d}/log/x.jsonl")
+    scan = rolefit.scan_logs([tmp_path])
+    assert scan.skipped_count == rolefit.SKIPPED_NAMES_SHOWN + 3
+    assert len(scan.skipped) == rolefit.SKIPPED_NAMES_SHOWN
+    assert scan.summary()["skipped_count"] == scan.skipped_count
+
+
+def test_a_walk_that_passes_its_entry_limit_stops_and_says_so_without_raising(tmp_path, monkeypatch):
+    for i in range(6):
+        write_log(tmp_path, f"run-{i}/stages/1", [log_line(1)])
+    monkeypatch.setattr(rolefit, "LOG_WALK_ENTRIES", 5)
+    scan = rolefit.scan_logs([tmp_path])
+    assert scan.stopped and "more than 5 entries" in scan.stopped[0]
+    assert scan.summary()["stopped"] == scan.stopped
+
+
+def test_a_logs_folder_that_is_a_link_is_followed_because_the_operator_chose_it(tmp_path):
+    real = tmp_path / "real"
+    write_log(real, "run-a/stages/1", [log_line(1)])
+    alias = tmp_path / "alias"
+    alias.symlink_to(real)
+    assert len(rolefit.scan_logs([alias]).turns) == 1
+
+
+def test_a_missing_logs_folder_is_reported_as_not_found(tmp_path):
+    scan = rolefit.scan_logs([tmp_path / "nope"])
+    assert scan.turns == [] and scan.stopped and "nope" in scan.stopped[0]
+
+
+def test_the_command_reports_the_skip_count_in_the_result_and_on_the_summary_line(tmp_path, capsys):
+    write_log(tmp_path, "run-a/stages/1", [log_line(i) for i in range(1, 4)])
+    _pipe(tmp_path, "leftover/log/pipe.jsonl")
+    out = tmp_path / "result.json"
+    with FakeModel(lambda r: call("shell", command="ls")) as server:
+        rolefit.main(["--endpoint", server.endpoint, "--model", "fake", "--logs", str(tmp_path), "--out", str(out),
+                      "--turns", "3", "--repeats", "1", "--sizes", "128"])
+    res = json.loads(out.read_text())
+    assert res["logs"]["skipped_count"] == 1 and res["logs"]["skipped"] == ["leftover/log/pipe.jsonl"]
+    assert "skipped 1 log entry that is not a regular file" in capsys.readouterr().out
+
+
+def test_a_folder_given_as_a_log_folder_itself_is_read(tmp_path):
+    # `--logs run/stages/2/log` names the log folder directly: no `log` folder lies below it, and its files still count.
+    log_dir = tmp_path / "run" / "stages" / "2" / "log"
+    log_dir.mkdir(parents=True)
+    (log_dir / "run-00001.jsonl").write_text(log_line(1) + "\n")
+    assert len(rolefit.scan_logs([log_dir]).turns) == 1
+
+
+@pytest.mark.parametrize("bad", ["a\0b", "x" * 5000, 42, None])
+def test_a_folder_that_is_not_a_usable_path_is_reported_and_never_raises(bad):
+    # Checklist item 1: a NUL byte, a name past the limit and a value that is not a path each become one named reason.
+    scan = rolefit.scan_logs([bad])
+    assert scan.turns == [] and len(scan.stopped) == 1

@@ -2973,16 +2973,17 @@ class Supervisor:
 
     def _repair_text(self, n: int, k: int, limit: int, failure: dict, raw: str) -> str:
         """The supervisor's message to a repair step: which round, where the check failed, and the end of its output."""
+        notes_line = f"If you kept notes, they are in `stages/{n}/{port_facts.NOTES_NAME}`: read them first."      # issue 859: the model's own list from the earlier step
         if failure.get("kind") == "numerics":
             return "\n".join([f"Port repair round {k} of {limit} for this attempt. The port ran to the end on the chips but disagrees with the CPU reference.",
-                               repair_help.numeric_report(failure), "The supervisor runs the same check again after this step, on the same chips and "
+                               notes_line, repair_help.numeric_report(failure), "The supervisor runs the same check again after this step, on the same chips and "
                                f"with the same reference. Only your edits under stages/{n}/port/ reach it.",
                                f"Tools: `python3 stages/{n}/stage_tools.py last-check` repeats these numbers. `python3 stages/{n}/stage_tools.py layer-diff` names the first "
                                "layer that differs from the CPU reference, when port_model.py defines `layer_outputs(model, ids)` (the stage task says what it returns). "
                                f"`python3 stages/{n}/stage_tools.py facts KEY` and `... show FILE --lines A:B` read the facts and your files. Change a file with "
                                f"`python3 stages/{n}/stage_tools.py edit FILE --old TEXT --new TEXT` and do not write the whole file again. {CHECK_RUNS_NOTE.format(n=n)}"])
         where = f"at the {failure['op']!r} request" if failure.get("op") else "before any request reached the port"
-        return "\n".join([f"Port repair round {k} of {limit} for this attempt. The port check failed {where}.",
+        return "\n".join([f"Port repair round {k} of {limit} for this attempt. The port check failed {where}.", notes_line,
                           f"The end of the check's output (stages/{n}/{port_repair.OUTPUT}):", "```", port_repair.tail(raw).rstrip(), "```",
                           "The supervisor runs the same check again after this step, on the same chips and with the same reference. "
                           f"Only your edits under stages/{n}/port/ reach it.",
