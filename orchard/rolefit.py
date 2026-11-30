@@ -122,8 +122,12 @@ class LogScan:
     `turns` are the replayable turns in a fixed order. `skipped` names the first few entries called `*.jsonl` under a log folder that were
     a link, a named pipe, a device or a socket, and `skipped_count` counts all of them: none is opened. `unreadable` names the regular
     files that could not be read (too large, changed while read, no permission). `stopped` holds a reason for each folder whose walk ended
-    early (missing, or past the entry or depth limit), so a reader can tell "no logs found" from "the walk did not finish"."""
+    early (missing, or past the entry or depth limit), so a reader can tell "no logs found" from "the walk did not finish".
+
+    Every turn of every log is held here with its full prompt, so a command that goes on to make requests calls `release_turns` once it has chosen
+    the turns to replay: the unselected ones then leave memory for the whole replay (review of PR 881, round 4). `turns_found` keeps the count."""
     turns: list = field(default_factory=list)
+    turns_found: int = 0
     files_read: int = 0
     skipped: list = field(default_factory=list)
     skipped_count: int = 0
@@ -131,8 +135,12 @@ class LogScan:
     unreadable_count: int = 0
     stopped: list = field(default_factory=list)
 
+    def release_turns(self) -> None:
+        """Drop the held turns (the count stays in `turns_found`)."""
+        self.turns = []
+
     def summary(self) -> dict:
-        return {"files_read": self.files_read, "turns": len(self.turns), "skipped_count": self.skipped_count, "skipped": self.skipped,
+        return {"files_read": self.files_read, "turns": self.turns_found, "skipped_count": self.skipped_count, "skipped": self.skipped,
                 "unreadable_count": self.unreadable_count, "unreadable": self.unreadable, "stopped": self.stopped}
 
     def describe(self) -> str:
@@ -205,6 +213,7 @@ def scan_logs(dirs) -> LogScan:
             scan.stopped.append(f"{d}: the walk ended early ({errno.errorcode.get(exc.errno, 'error') if exc.errno else 'error'})")
         for _, turns in sorted(found, key=lambda item: item[0]):
             scan.turns += turns
+    scan.turns_found = len(scan.turns)
     return scan
 
 
@@ -472,7 +481,8 @@ def _canary(endpoint, model, http, kwargs) -> dict:
     return {"passed": "42" in text, "answer": text.strip()[:200]}
 
 
-REQUEST_RESERVED = frozenset({"model", "messages", "tools", "stream", "max_tokens", "temperature"})
+# `n` is reserved because the checks read the first choice of each reply: a request for several choices would leave the others uninspected (review of PR 881, round 4).
+REQUEST_RESERVED = frozenset({"model", "messages", "tools", "stream", "max_tokens", "temperature", "n"})
 
 
 def parse_request_extra(text: str | None) -> tuple[dict | None, str | None]:
@@ -540,6 +550,7 @@ def main(argv=None, *, http=post_json) -> int:
     turns = collect_turns(args.logs, limit=args.turns, scan=scan)
     fails = collect_failures(args.logs, scan=scan)
     parts = {"canary": _canary(args.endpoint, args.model, http, kwargs), "logs": scan.summary()}
+    scan.release_turns()          # `turns` and `fails` hold what the replay needs; the rest of the logs need not stay in memory while it runs
     replayed = replay(args.endpoint, args.model, turns, http=http, chat_template_kwargs=kwargs)
     parts["format"] = {**judge_format(replayed), "sources": sorted({t.source for t in turns})}
     parts["failures"] = judge_failures(replay_failures(args.endpoint, args.model, fails, repeats=args.repeats,

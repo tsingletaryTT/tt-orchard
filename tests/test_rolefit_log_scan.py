@@ -182,3 +182,43 @@ def test_an_os_error_during_the_walk_is_recorded_and_the_result_is_still_written
     assert len(scan.turns) == 1 and len(scan.stopped) == 1
     assert errno.errorcode[code] in scan.stopped[0]
     assert "private-name" not in scan.stopped[0], "only the errno name is kept; the exception's own path text is dropped"
+
+
+def test_turns_that_were_not_selected_are_not_kept_alive_while_the_replay_runs(tmp_path, monkeypatch):
+    # Review of PR 881, round 4: `main` kept the whole scan, with every turn of every log and its full prompt, referenced until it returned, so a
+    # run of many logs held all of them in memory for the whole replay. Only the turns that were selected for the replay need to stay.
+    import gc
+    import weakref
+    write_log(tmp_path, "run-a/stages/1", [log_line(i) for i in range(1, 7)])
+    refs = []
+    real_scan = rolefit.scan_logs
+
+    def spy(dirs):
+        scan = real_scan(dirs)
+        refs.extend(weakref.ref(t) for t in scan.turns)
+        return scan
+    monkeypatch.setattr(rolefit, "scan_logs", spy)
+    alive_at_replay = []
+
+    def script(request):
+        if request["messages"][0]["content"].startswith("What is 7 times 6"):
+            return final("42")
+        if "tools" in request and not alive_at_replay:
+            gc.collect()
+            alive_at_replay.append(sum(1 for r in refs if r() is not None))
+        return call("shell", command="ls")
+    out = tmp_path / "r.json"
+    with FakeModel(script) as server:
+        rolefit.main(["--endpoint", server.endpoint, "--model", "fake", "--logs", str(tmp_path), "--out", str(out),
+                      "--turns", "2", "--repeats", "1", "--sizes", "128"])
+    assert len(refs) == 6 and alive_at_replay == [2], alive_at_replay          # 2 selected turns, 4 released
+    assert json.loads(out.read_text())["logs"]["turns"] == 6, "the result still reports how many turns the logs held"
+
+
+def test_releasing_the_turns_empties_the_list_and_keeps_the_count_in_the_summary(tmp_path):
+    # The contract of `release_turns`: a summary taken after the release still says how many turns the logs held.
+    write_log(tmp_path, "run-a/stages/1", [log_line(i) for i in range(1, 5)])
+    scan = rolefit.scan_logs([tmp_path])
+    assert len(scan.turns) == 4 and scan.turns_found == 4
+    scan.release_turns()
+    assert scan.turns == [] and scan.turns_found == 4 and scan.summary()["turns"] == 4

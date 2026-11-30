@@ -100,7 +100,7 @@ def test_request_extra_is_added_to_every_request_the_run_sends(tmp_path):
 
 def test_request_extra_cannot_replace_a_field_the_replay_depends_on(tmp_path, capsys):
     _logs(tmp_path)
-    for key in ("model", "messages", "tools", "stream", "max_tokens", "temperature"):
+    for key in ("model", "messages", "tools", "stream", "max_tokens", "temperature", "n"):
         code, _, _ = (None, None, None)
         out = tmp_path / "r.json"
         with FakeModel(_good) as server:
