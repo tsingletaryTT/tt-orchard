@@ -12,6 +12,7 @@ import pytest
 
 from fake_model import FakeModel, call, final
 from orchard import rolefit
+from hostile_inputs import run_limited
 from test_rolefit import log_line, write_log
 
 CANARY = "What is 7 times 6"
@@ -253,3 +254,34 @@ def test_a_thinking_off_run_whose_server_writes_an_empty_wrapper_is_reported_as_
     _, res, _ = _run(tmp_path, script, "--thinking-off")
     assert res["thinking_off"]["honoured"] is True and res["thinking_off"]["replies_with_reasoning"] == 0
     assert "thinking-off" not in res["verdict"]["not_checked"]
+
+
+# ------------------------------------------------------------------------------------ review of PR 881, round 8: time on many think tags
+
+@pytest.mark.parametrize("expression", ["'<think>' * 100000", "'<think>a' * 100000", "'<think></think>' * 50000 + '42'", "'</think>' * 100000",
+                                        "'<think>  ' * 80000 + '</think>'", "'x</think>' * 60000"])
+def test_a_reply_made_of_many_think_tags_is_judged_in_one_pass(expression):
+    # The candidate model is untrusted and the check runs on every replay and every failure retry. A lazy `<think>(.*?)</think>` scanned to the end of
+    # the reply for each opening tag with no closer: 112 KB of `<think>` took 10 s, and the time grew with the square of the length. The text is
+    # built inside a limited child with a timeout (tests/hostile_inputs.py), so a regression fails here and does not stall the suite.
+    import subprocess
+    code = f"from orchard import rolefit\nrolefit.holds_reasoning({{'content': {expression}}})\n"
+    try:
+        done = run_limited(code, timeout=30)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"{expression} took longer than 30 s")
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("content, expected", [
+    ("<think>a<think>b", True),                 # text between two opening tags, and the second never closes
+    ("<think>a<think>", True),                  # text between two opening tags, with nothing after the second
+    ("<THINK>work</THINK>42", True),            # the tags match in any letter case
+    ("<think><think>", False), ("<think>  <think>  </think>", False), ("</think></think>", False),
+    ("a<think></think>", False),                # text before an opening tag is answer text
+    ("a<think></think>b", False), ("<think></think><think></think>42", False),
+    ("x<think></think>y</think>", True),        # text before a lone closing tag, whatever empty pairs lie between
+    ("<think>real</think><think></think>", True), ("<think>\n</think>\n<think>\n", False), ("<think>\n</think>\n<think>go", True),
+])
+def test_think_tag_edge_cases_are_judged_by_the_text_between_the_tags(content, expected):
+    assert rolefit.holds_reasoning({"content": content}) is expected

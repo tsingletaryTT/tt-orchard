@@ -277,21 +277,23 @@ def classify(message: dict, finish) -> str:
     return "ok" if (message.get("content") or "").strip() else "empty"
 
 
-_THINK_PAIR = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
-_THINK_OPEN = re.compile(r"<think>", re.IGNORECASE)
-_THINK_CLOSE = re.compile(r"</think>", re.IGNORECASE)
+_THINK_TAG = re.compile(r"</?think>", re.IGNORECASE)      # one fixed tag: the scan below is a single pass, with no backtracking
 
 
 def holds_reasoning(message) -> bool:
     """Does one chat reply hold reasoning text (issue 856)? True when the reasoning field (`reasoning_content`, or `reasoning` in later vLLM)
     has text, or the content holds think tags around text. An empty wrapper is not reasoning: a server with thinking off often still writes
-    `<think>\\n\\n</think>` before the answer (review of PR 881, round 2; the repo's own evidence holds one). Three forms count:
+    `<think>\\n\\n</think>` before the answer (review of PR 881, round 2; the repo's own evidence holds one). In the content, text counts when it is
 
-    - a closed pair with text between the tags;
-    - text before a lone closing tag (the template put the opening tag in the prompt);
-    - text after an opening tag that never closes.
+    - before a closing tag (between a pair, or before a lone closing tag, as when the template put the opening tag in the prompt);
+    - between two opening tags, or
+    - after an opening tag that never closes.
 
-    Anything that is not a chat message holds none."""
+    Text before an opening tag is the answer, and a tag with only white space around it holds none.
+
+    The content is read in one pass over the tags (review of PR 881, round 8). The model under test is untrusted, and a lazy `<think>(.*?)</think>`
+    scanned to the end of the reply for each opening tag that had no closer: 112 KB of `<think>` took 10 s, and the time grew with the square of
+    the length. Anything that is not a chat message holds no reasoning."""
     if not isinstance(message, dict):
         return False
     for key in ("reasoning_content", "reasoning"):
@@ -300,14 +302,19 @@ def holds_reasoning(message) -> bool:
     content = message.get("content")
     if not isinstance(content, str):
         return False
-    if any(body.strip() for body in _THINK_PAIR.findall(content)):
-        return True
-    rest = _THINK_PAIR.sub("", content)                 # what is left once every closed pair is gone: empty pairs held no text
-    close = _THINK_CLOSE.search(rest)
-    if close and rest[:close.start()].strip():
-        return True
-    opened = _THINK_OPEN.search(rest)
-    return bool(opened and rest[opened.end():].strip())
+    last, inside = 0, False                 # where the text since the previous tag starts, and whether an opening tag is still open
+    for tag in _THINK_TAG.finditer(content):
+        text = content[last:tag.start()]
+        if tag.group()[1] == "/":           # a closing tag: text before it was inside a pair, or before a lone closing tag
+            if text.strip():
+                return True
+            inside = False
+        else:                               # an opening tag: text before it is the answer, unless a tag opened earlier and never closed
+            if inside and text.strip():
+                return True
+            inside = True
+        last = tag.end()
+    return inside and bool(content[last:].strip())
 
 
 def _chat(endpoint: str, body: dict, http) -> dict:
