@@ -39,7 +39,7 @@ What the result says it did not read or check (issues 855, 856, 858):
   `PASS (not checked: failures)`. `--require-failure-replay` turns that into a failure.
 - `--thinking-off` sends the Qwen switch, and `--request-extra JSON` adds fields to every request for another family (Hy4-flash takes
   `reasoning_effort: "no_think"`). The replies are inspected afterwards: a reply that holds reasoning text (an empty `<think></think>` wrapper is not text) means the run was not an off run, and
-  `thinking-off` joins `not_checked`. The result's `request` records what was sent.
+  `thinking-off` joins `not_checked`. A reply that reasoned and then failed a later check (object arguments, a malformed tool call) still counts. The result's `request` records what was sent.
 
 The endpoint must be on this machine, as with the tier config. Nothing here talks to a remote service.
 """
@@ -267,8 +267,11 @@ def classify(message: dict, finish) -> str:
                 return "unknown_tool"
         for c in calls:
             fn = c["function"]
+            raw = fn.get("arguments") or ""
+            # The agent loop turns anything that is not a string into JSON text (orchard/agent.py), so a server that sends the arguments as an
+            # object works in it, and it does here (review of PR 881, round 9: `json.loads` of an object raised TypeError and dropped the row).
             try:
-                args = json.loads(fn.get("arguments") or "")
+                args = json.loads(raw if isinstance(raw, str) else json.dumps(raw))
             except ValueError:
                 return "bad_arguments"
             if not isinstance(args, dict) or any(k not in args for k in TOOL_NAMES[fn["name"]]):
@@ -328,19 +331,21 @@ def _one(endpoint, model, turn: Turn, temperature, http, clock, kwargs) -> dict:
         body["chat_template_kwargs"] = kwargs
     row = {"source": turn.source, "turn": turn.turn}
     start = clock()
+    reasoned = None              # None until a reply has been read; set before anything that can raise on its shape (review of PR 881, round 9)
     try:
         data = _chat(endpoint, body, http)
         choice = data["choices"][0]
+        reasoned = holds_reasoning(choice.get("message"))
         split = served_verify.reasoning_split(data)
         row.update(verdict=classify(choice.get("message") or {}, choice.get("finish_reason")),
-                   reasoned=holds_reasoning(choice.get("message")),
+                   reasoned=reasoned,
                    finish_reason=choice.get("finish_reason"),
                    completion_tokens=(data.get("usage") or {}).get("completion_tokens"), detail="",
                    reasoning_tokens=split["reasoning_tokens"] if split else None, answer_tokens=split["answer_tokens"] if split else None,
                    token_basis=split["basis"] if split else None)
-    except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:       # a malformed reply from the model under test must not end the run
         row.update(verdict="error", finish_reason=None, completion_tokens=None, detail=f"{type(exc).__name__}: {exc}",
-                   reasoned=None, reasoning_tokens=None, answer_tokens=None, token_basis=None)
+                   reasoned=reasoned, reasoning_tokens=None, answer_tokens=None, token_basis=None)
     row["seconds"] = round(max(clock() - start, 0.0), 3)
     return row
 
@@ -393,8 +398,12 @@ def judge_failures(replayed: list[dict], *, require: bool = False) -> dict:
 def thinking_off_check(asked: bool, replayed: list[dict]) -> dict:
     """Did a run that asked for thinking off get it (issue 856)? The Qwen switch (`enable_thinking: false`) is ignored by other model
     families, and a server that ignores it keeps reasoning, so the run was not an off run. `honoured` is True when no replayed reply holds
-    reasoning text, False when one does, and None when the run did not ask or no reply could be read."""
-    rows = [r for r in replayed if r.get("verdict") != "error"]
+    reasoning text, False when one does, and None when the run did not ask or no reply could be read.
+
+    A row counts when its reply was read, whatever else went wrong with it: a reply that reasoned and then failed a later step (object arguments, a
+    malformed tool call) is still a reply that reasoned (review of PR 881, round 9). Only a row with no reasoning verdict (the request failed,
+    or the reply had no choice to read) is left out."""
+    rows = [r for r in replayed if r.get("reasoned") is not None]
     with_reasoning = sum(1 for r in rows if r.get("reasoned"))
     honoured = (with_reasoning == 0) if (asked and rows) else None
     return {"asked": asked, "honoured": honoured, "replies": len(rows), "replies_with_reasoning": with_reasoning}

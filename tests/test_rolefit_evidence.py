@@ -285,3 +285,77 @@ def test_a_reply_made_of_many_think_tags_is_judged_in_one_pass(expression):
 ])
 def test_think_tag_edge_cases_are_judged_by_the_text_between_the_tags(content, expected):
     assert rolefit.holds_reasoning({"content": content}) is expected
+
+
+# ------------------------------------------------------------------------------------ review of PR 881, round 9: a reply that fails after it was read
+
+# The model under test is untrusted. A reply that raised inside `_one` after it arrived (object-valued tool arguments made `json.loads` raise
+# TypeError; a malformed tool call raised AttributeError, which `_one` did not catch at all) became an error row, the thinking-off check skipped
+# error rows, and a reply that reasoned vanished from its count: three replies with one of them reasoning and failing reported "honoured".
+
+def _tool_call_reply(arguments, **extra):
+    return {"role": "assistant", "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "shell", "arguments": arguments}}], **extra}
+
+
+def _one_row(message):
+    turn = rolefit.Turn("s", 1, [{"role": "user", "content": "hi"}], {}, None, 2, None)
+
+    def http(url, body, timeout):
+        return {"choices": [{"index": 0, "message": message, "finish_reason": "stop"}], "usage": {"completion_tokens": 5}}
+    return rolefit._one("http://127.0.0.1:9/v1", "m", turn, 0.0, http, lambda: 0.0, None)
+
+
+@pytest.mark.parametrize("arguments, expected", [({"command": "ls"}, "ok"), ('{"command": "ls"}', "ok"), ([1, 2], "bad_arguments"),
+                                                 (7, "bad_arguments"), ({"wrong": 1}, "bad_arguments"), ("not json", "bad_arguments"),
+                                                 ("", "bad_arguments"), (None, "bad_arguments")])
+def test_classify_accepts_object_arguments_as_the_agent_loop_does(arguments, expected):
+    # The loop turns anything that is not a string into JSON text (orchard/agent.py), so a server that sends the arguments as an object works
+    # in it; the role-fit test must say the same.
+    assert rolefit.classify(_tool_call_reply(arguments), "tool_calls") == expected
+
+
+def test_a_reply_with_object_arguments_is_judged_and_its_reasoning_is_kept():
+    row = _one_row(_tool_call_reply({"command": "ls"}, reasoning_content="let me think"))
+    assert row["verdict"] == "ok" and row["reasoned"] is True
+
+
+@pytest.mark.parametrize("tool_calls", [[5], ["x"], [None], [{"function": 3}], [{"function": {"name": "shell", "arguments": object()}}]])
+def test_a_malformed_tool_call_is_an_error_row_that_still_says_whether_the_reply_reasoned(tool_calls):
+    row = _one_row({"role": "assistant", "content": "", "tool_calls": tool_calls, "reasoning_content": "let me think"})
+    assert row["verdict"] in ("error", "unknown_tool", "bad_arguments"), row
+    assert row["reasoned"] is True, row
+
+
+def test_a_reply_that_could_not_be_read_at_all_has_no_reasoning_verdict():
+    turn = rolefit.Turn("s", 1, [{"role": "user", "content": "hi"}], {}, None, 2, None)
+
+    def http(url, body, timeout):
+        raise OSError("connection refused")
+    row = rolefit._one("http://127.0.0.1:9/v1", "m", turn, 0.0, http, lambda: 0.0, None)
+    assert row["verdict"] == "error" and row["reasoned"] is None
+
+
+def test_the_thinking_off_check_counts_an_error_row_that_reasoned_and_skips_one_it_could_not_read():
+    rows = [{"verdict": "error", "reasoned": True}, {"verdict": "ok", "reasoned": False}, {"verdict": "ok", "reasoned": False},
+            {"verdict": "error", "reasoned": None}]
+    assert rolefit.thinking_off_check(True, rows) == {"asked": True, "honoured": False, "replies": 3, "replies_with_reasoning": 1}
+    assert rolefit.thinking_off_check(True, [{"verdict": "error", "reasoned": None}])["honoured"] is None
+
+
+@pytest.mark.parametrize("bad_reply", [_tool_call_reply({"command": "ls"}, reasoning_content="think"),
+                                       {"role": "assistant", "content": "", "tool_calls": [5], "reasoning_content": "think"}])
+def test_a_thinking_off_run_where_one_reply_reasons_and_fails_is_not_reported_as_honoured(tmp_path, bad_reply):
+    _logs(tmp_path)
+    seen = {"n": 0}
+
+    def script(request):
+        if request["messages"][0]["content"].startswith(CANARY):
+            return final("42")
+        if "tools" not in request:
+            return final("x")
+        seen["n"] += 1
+        return bad_reply if seen["n"] == 1 else call("shell", command="ls")
+    code, res, _ = _run(tmp_path, script, "--thinking-off")
+    assert res["thinking_off"]["honoured"] is False and res["thinking_off"]["replies_with_reasoning"] == 1, res["thinking_off"]
+    assert "thinking-off" in res["verdict"]["not_checked"]
