@@ -33,10 +33,13 @@ from pathlib import Path
 
 from orchard import full_port, port_construction, residency, safeio
 from orchard.commands import run_command
-from orchard.defaults import FIRST_WRITE_TURNS
+from orchard.defaults import AGENT_MAX_TURNS, FIRST_WRITE_TURNS
 
 SCHEMA = "orchard-port-facts/1"
 FACTS_NAME = "port_facts.json"
+NOTES_NAME = "notes.md"           # the coder's own list of what is done and what is left, in the stage directory (issue 859); a repair step is told to read it
+DONE_START = "How you know this step is finished."   # the first words of `done_text`; `lift_opening` and the tests find the paragraph by them
+DONE_SIGN = "static device-ops check passed"   # the start of the line `stage_tools.py gate-check` prints when it passes (port_check.py static_main); tests/test_stage2_done_text.py runs the tool and reads it back
 SKELETON = Path(__file__).resolve().parent / "skills" / "full-port-templates" / "port_model_skeleton.py"
 SKELETON_NAME = "port_model.py"
 FIRST_VERSION_TURNS = FIRST_WRITE_TURNS   # choice (defaults.py): the watchdog nudges at 20 turns with no file written; a first version by 12 leaves room to refine, and at 12 the write-deadline hint arrives
@@ -627,11 +630,39 @@ def tools_text(stage: int = 2, *, facts: bool = True, cheat: bool = True) -> str
     return "\n".join(lines)
 
 
+def done_text(turns: int = AGENT_MAX_TURNS) -> str:
+    """The opening paragraph of the stage 2 prepare task: what finished looks like (issue 859). In the Hy4-flash trial a model wrote its port at
+    turn 14 and spent the other 46 turns on file writes and shell calls without a final answer.
+
+    The sign is the line `gate-check` prints (DONE_SIGN). `last-check` is named as a thing that does not count, because it shows the run from
+    before the step and a write does not run the check again; the issue proposed it as part of the sign, and the code says otherwise. The real
+    check runs after the model replies with no tool call. `turns` is the step's budget (the agent's `max_turns`)."""
+    return (f"{DONE_START} Run `python3 stages/2/stage_tools.py gate-check`. When it prints a line that starts with "
+            f"`{DONE_SIGN}`, the port is ready: reply with a short summary and no tool call. The supervisor runs the real check after that, "
+            "on the chips. These do not mean the step is finished: a file written, a command that printed no error, `gate-check` ending "
+            "without that line. A clean `last-check` does not count either: `last-check` shows an older run and does not run the check "
+            f"again. You have {turns} model turns in this step. Before each shell command, write one plain sentence that says what it is "
+            f"for. Keep a short list of what is done and what is left in `stages/2/{NOTES_NAME}`; a repair step reads it.")
+
+
+def lift_opening(extra):
+    """(opening, rest) of a supervisor note. The note is appended after the generic task, the run facts and the earlier stages, so a paragraph
+    that opens it is read last (review of PR 881, round 3). When the note starts with `done_text`, that paragraph comes back as the opening, for
+    the caller to put at the front of the message, and `rest` is the note without it (None when nothing is left). Any other note, or None,
+    comes back unchanged with no opening."""
+    if isinstance(extra, str) and extra.startswith(DONE_START):
+        opening, _, rest = extra.partition("\n\n")
+        return opening, (rest or None)
+    return None, extra
+
+
 def prepare_note(*, facts: bool, skeleton: bool, excerpts: bool = False, cheat: bool = True, construction: bool = False,
-                 idioms: bool = False) -> str:
+                 idioms: bool = False, turns: int = AGENT_MAX_TURNS) -> str:
     """What the supervisor adds to the coder's prepare task for a full port. The generic prepare task names only hw_test.json and
-    handoff.json; the port itself is described only in the skill, and the coder explored and wrote nothing."""
-    parts = [f"This stage's check is the supervisor's: when you finish, it puts its own `stages/2/port_check.py` back and rewrites "
+    handoff.json; the port itself is described only in the skill, and the coder explored and wrote nothing. It opens with `done_text`, and
+    `Supervisor._step` moves that paragraph to the front of the message with `lift_opening`."""
+    parts = [done_text(turns),
+             f"This stage's check is the supervisor's: when you finish, it puts its own `stages/2/port_check.py` back and rewrites "
              f"`hw_test.json` to its fixed command (`{full_port.COMMAND}`). Your work in this step is the port module, "
              f"`stages/2/port/port_model.py`."]
     if excerpts:

@@ -304,3 +304,105 @@ def test_withdrawing_hints_refunds_the_budget_also_after_a_restart(tmp_path):
     assert lad.respond("a", [_hint_finding()], 2) == "nudge"          # live ladder: budget refunded
     act.take_nudges("a")
     assert Ladder(act, led, {"a"}).respond("a", [_hint_finding()], 2) == "nudge"   # replayed ladder: one delivered, budget left
+
+
+# ---- a write to the notes file is no progress on the port (review of PR 881, round 6) -----------------------------
+#
+# The stage 2 task asks the model to keep a short list in `stages/2/notes.md` (issue 859). The watchdog counted any successful write_file as a
+# write, so the notes restarted the 12-turn count, cancelled a hint that was queued, and let a model that never touched `port_model.py` go on
+# reading. A write to that one file does not reset either rule, and it does not withdraw a hint.
+
+def notes_wrote(turn, agent="a"):
+    return Event(ts=turn + 0.5, agent=agent, kind="tool_result", tool="write_file", wrote=True, notes=True, turn=turn)
+
+
+def _first(detector, events):
+    for e in events:
+        found = detector.feed(e)
+        if found is not None:
+            return found
+    return None
+
+
+def test_the_deadline_fires_when_the_only_write_is_to_the_notes_file():
+    n = FIRST_WRITE_TURNS
+    reads = []
+    with_notes = []
+    for t in range(1, n + 3):
+        reads += [resp(t), read(t)]
+        with_notes += [resp(t), notes_wrote(t) if t == 3 else read(t)]
+    control = _first(det(), reads)
+    found = _first(det(), with_notes)
+    assert control is not None and found is not None and found.ts == control.ts, "the notes write moved the deadline"
+
+
+def test_a_write_to_another_file_still_restarts_the_count():
+    n = FIRST_WRITE_TURNS
+    events = []
+    for t in range(1, n + 3):
+        events += [resp(t), wrote(t) if t == 3 else read(t)]
+    assert _first(det(), events) is None
+
+
+def test_no_file_written_is_not_reset_by_a_notes_write():
+    d = NoFileWritten(turns=3)
+    events = [resp(1), read(1), resp(2), notes_wrote(2), resp(3), read(3)]
+    assert _first(d, events) is not None
+    d = NoFileWritten(turns=3)
+    assert _first(d, [resp(1), read(1), resp(2), wrote(2), resp(3), read(3)]) is None      # the control: another write resets it
+
+
+def test_a_notes_write_does_not_withdraw_a_hint_that_is_still_queued(tmp_path):
+    led = Ledger(tmp_path / "ledger.jsonl")
+    act = _Actuator()
+    wd = Watchdog([det()], Ladder(act, led, {"a"}))
+    for e in stream(FIRST_WRITE_TURNS) + [resp(FIRST_WRITE_TURNS + 1)]:
+        wd.feed(e)
+    assert act.queued == [f"HINT after {FIRST_WRITE_TURNS}"]
+    wd.feed(notes_wrote(FIRST_WRITE_TURNS + 1))
+    assert act.queued == [f"HINT after {FIRST_WRITE_TURNS}"]
+    assert not [e for e in led.read() if e["data"].get("hint_withdrawn")]
+
+
+@pytest.mark.parametrize("path, expected", [("notes.md", True), ("stages/2/notes.md", True), ("./notes.md", True),
+                                            ("port/notes.md", False), ("evidence/notes.md", False), ("port_model.py", False),
+                                            ("notes.md.bak", False), ("NOTES.md", False), ("sub/../notes.md", True)])
+def test_write_file_marks_only_the_stage_directorys_own_notes_file(tmp_path, path, expected):
+    from orchard.agent import Tools, agent_env
+    run = tmp_path / "run"
+    sd = run / "stages" / "2"
+    (sd / "evidence").mkdir(parents=True)
+    tools = Tools(run, sd, agent_env(run))
+    result = tools.write_file(path, f"content of {path}\n")
+    assert result.startswith("wrote "), result
+    assert tools.last_write_notes is expected
+
+
+def test_a_refused_write_is_not_marked_as_a_notes_write(tmp_path):
+    from orchard.agent import Tools, agent_env
+    run = tmp_path / "run"
+    sd = run / "stages" / "2"
+    sd.mkdir(parents=True)
+    tools = Tools(run, sd, agent_env(run))
+    assert tools.write_file("notes.md", "first\n").startswith("wrote ") and tools.last_write_notes is True
+    assert tools.write_file("../outside/notes.md", "x\n").startswith("refused") and tools.last_write_notes is False, "the mark is per call"
+
+
+@pytest.mark.parametrize("path", ["notes.md", "stages/2/notes.md"])
+def test_step_level_notes_written_just_before_the_deadline_do_not_hide_the_hint(tmp_path, path):
+    from fake_model import call, final
+    n = FIRST_WRITE_TURNS
+    script = ([call("read_file", path="a.txt") for _ in range(n - 2)] + [call("write_file", path=path, content="done: read the facts\n")]
+              + [call("read_file", path="a.txt") for _ in range(4)] + [final("done")])
+    sent = _run_step(tmp_path, script)
+    assert sum(m.startswith("HINT after") for m in sent[-1]) == 1
+
+
+def test_step_level_a_write_to_another_file_at_the_same_point_does_hide_the_hint(tmp_path):
+    # The control for the test above: the same script with a port-like file in place of the notes. The instrument tells the two apart.
+    from fake_model import call, final
+    n = FIRST_WRITE_TURNS
+    script = ([call("read_file", path="a.txt") for _ in range(n - 2)] + [call("write_file", path="evidence/port.py", content="x = 1\n")]
+              + [call("read_file", path="a.txt") for _ in range(4)] + [final("done")])
+    sent = _run_step(tmp_path, script)
+    assert not any("HINT after" in m for requests in sent for m in requests)

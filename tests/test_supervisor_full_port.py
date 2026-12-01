@@ -651,6 +651,22 @@ def test_the_coder_starts_from_a_facts_file_a_skeleton_and_a_task_that_says_to_w
     assert {"port facts written", "port skeleton copied"} <= decisions
 
 
+def test_the_stage_2_task_the_model_receives_opens_with_what_finished_looks_like(rig):
+    # Review of PR 881, round 3: `done_text` was the first paragraph of the supervisor's note, and the note is appended after the generic task, the
+    # run facts and the earlier stages, so the model met it last. The message the first prepare turn receives must begin with it, once.
+    from orchard import port_facts
+    _snapshot_with_weights(rig)
+    make(rig)
+    seen = _watch_first_prepare(rig)
+    rig.on_sleep = lambda: Control(rig.run_dir).write("abort")
+    rig.run()
+    user = seen["user"]
+    assert user.startswith(port_facts.done_text()), user[:200]
+    assert user.count(port_facts.DONE_START) == 1, "the opening is moved to the front and not repeated under the supervisor heading"
+    assert "## From the supervisor" in user and port_facts.DONE_START not in user.split("## From the supervisor", 1)[1]
+    assert "within 12 turns" in user.split("## From the supervisor", 1)[1], "the rest of the note stays where it was"
+
+
 def test_a_snapshot_the_facts_cannot_read_leaves_no_facts_file_and_the_task_still_says_to_write_early(rig):
     make(rig)                                   # the rig's snapshot has a tokenizer and no config or weights
     seen = _watch_first_prepare(rig)
