@@ -51,7 +51,7 @@
  "orchard/reported_cmd.py": 6,
  "orchard/research/http.py": 2,
  "orchard/research/report.py": 1,
- "orchard/rolefit.py": 2,
+ "orchard/rolefit.py": 1,
  "orchard/server.py": 3,
  "orchard/settings.py": 6,
  "orchard/setup_machine.py": 3,

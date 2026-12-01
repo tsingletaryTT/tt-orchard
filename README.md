@@ -1544,9 +1544,18 @@ and records prefill and decode speed at 8K and 32K prompt tokens. That speed com
 python3 -m orchard.rolefit --endpoint http://127.0.0.1:8001/v1 --model <MODEL> --logs <RUNS_DIR> --out result.json
 ```
 
-Options: `--turns` (default 50), `--repeats` (default 5), `--sizes` (default `8192,32768`) and
-`--thinking-off` (sends `enable_thinking=false`, as the loop does for the Qwen3.8 coder). Exit 0 passed,
-1 failed, 2 refused (a remote endpoint).
+Options: `--turns` (default 50), `--repeats` (default 5; 1 or more, because with none no failure turn would be replayed), `--sizes` (default `8192,32768`),
+`--thinking-off` (sends `enable_thinking=false`, as the loop does for the Qwen3.8 coder; that switch belongs to Qwen chat
+templates), `--request-extra JSON` (fields added to every chat request, for example `'{"reasoning_effort": "no_think"}'` for
+Hy4-flash; the fields the replay depends on are refused) and `--require-failure-replay` (fail when no recorded failure turn
+was found). Exit 0 passed, 1 failed, 2 refused (a remote endpoint or a bad `--request-extra`).
+
+What the result says it did not check (issues 855, 856, 858): the log scan opens regular `*.jsonl` files under a `log` folder
+and nothing else. A link, named pipe or device with such a name is skipped and counted, and the first few names are printed
+(`logs.skipped_count`; the printed names have control characters escaped, and the JSON result keeps the raw names); a walk that passes its limits or a folder that is missing is named in `logs.stopped`. A PASS with no
+failure turn replayed prints `PASS (not checked: failures)`, and `verdict.not_checked` lists it. After a `--thinking-off` run
+the replies are inspected: when a reply still holds reasoning text (a reasoning field with text, or think tags around text; an empty `<think></think>` wrapper does not count), the summary says `thinking-off not honoured: K of N replies
+still hold reasoning` and `thinking-off` joins `not_checked`. The result records what was sent in `request`.
 
 ### 5.3c The prompt suite in stages 2 and 4
 

@@ -2979,20 +2979,21 @@ class Supervisor:
 
     def _repair_text(self, n: int, k: int, limit: int, failure: dict, raw: str) -> str:
         """The supervisor's message to a repair step: which round, where the check failed, and the end of its output."""
+        notes_line = f"If you kept notes, they are in `stages/{n}/{port_facts.NOTES_NAME}`: read them first."      # issue 859: the model's own list from the earlier step
         if failure.get("kind") == "numerics":
             previous = None                    # the agreement the last round started from, so the report can say whether the edit moved it
             if k > 1:
                 earlier = repair_help._round_entry(self.ledger.read(), n, k - 1)
                 previous = repair_help._data(earlier).get("agreement") if earlier else None
             return "\n".join([f"Port repair round {k} of {limit} for this attempt. The port ran to the end on the chips but disagrees with the CPU reference.",
-                               repair_help.numeric_report(failure, previous), "The supervisor runs the same check again after this step, on the same chips and "
+                               notes_line, repair_help.numeric_report(failure, previous), "The supervisor runs the same check again after this step, on the same chips and "
                                f"with the same reference. Only your edits under stages/{n}/port/ reach it.",
                                f"Tools: `python3 stages/{n}/stage_tools.py last-check` repeats these numbers. `python3 stages/{n}/stage_tools.py layer-diff` names the first "
                                "layer that differs from the CPU reference, when port_model.py defines `layer_outputs(model, ids)` (the stage task says what it returns). "
                                f"`python3 stages/{n}/stage_tools.py facts KEY` and `... show FILE --lines A:B` read the facts and your files. Change a file with "
                                f"`python3 stages/{n}/stage_tools.py edit FILE --old TEXT --new TEXT` and do not write the whole file again. {CHECK_RUNS_NOTE.format(n=n)}"])
         where = f"at the {failure['op']!r} request" if failure.get("op") else "before any request reached the port"
-        return "\n".join([f"Port repair round {k} of {limit} for this attempt. The port check failed {where}.",
+        return "\n".join([f"Port repair round {k} of {limit} for this attempt. The port check failed {where}.", notes_line,
                           f"The end of the check's output (stages/{n}/{port_repair.OUTPUT}):", "```", port_repair.tail(raw).rstrip(), "```",
                           "The supervisor runs the same check again after this step, on the same chips and with the same reference. "
                           f"Only your edits under stages/{n}/port/ reach it.",
@@ -4955,7 +4956,9 @@ class Supervisor:
                          finished=self._finished_check(spec, phase, stage_dir))
         name = deliverable(spec, phase)
         step.deliverable_stamp = file_stamp(stage_dir / name) if name else None
-        out = step.run(system, f"{user}\n\n## From the supervisor\n{extra}" if extra else user)
+        opening, extra = port_facts.lift_opening(extra)         # a note that opens with what finished looks like goes first in the message (issue 859)
+        message = f"{user}\n\n## From the supervisor\n{extra}" if extra else user
+        out = step.run(system, f"{opening}\n\n{message}" if opening else message)
         if out.status == "error" and out.detail.startswith(runaway.REPLIES_CAPPED_MARK):
             # The coder's replies ran away across the stage (issue 458, item 4): the block names the replies as the cause.
             self._block(n, out.detail)
