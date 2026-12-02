@@ -1,0 +1,4 @@
+target = "0.9.213"
+summary = "Coder steps record prompt and cached tokens, the phase moves out of the system message so a prefix cache can reuse it, a replay reports the cached share of a recorded stage, and the role-fit replay sends each turn's whole prompt (issues 888, 892)."
+pr = 895
+kind = "fix"

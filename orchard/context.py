@@ -125,15 +125,20 @@ def build_messages(*, spec: StageSpec, phase: str, run_dir, stage_dir, skill_pat
     run_dir, stage_dir = Path(run_dir), Path(stage_dir)
     n = spec.number
     skill = render(_read(skill_path), paths, source=str(skill_path)) if skill_path else ""
+    # Prompt order is cache order (issue 888). A server with a prefix cache reuses a request only up to the first token that differs from an
+    # earlier one, so what is the same in every step of a stage comes first and what changes comes last. The qwen-tt engine saves the
+    # model state at the end of the system message, so the system message must be byte for byte the same in every step of a stage: the phase,
+    # which differs between the steps, is named at the head of the user message. Measured on that engine (docs/run-logs/2026-12-01-prompt-prefix.md):
+    # with the phase in the system message the first request of a finish step reused none of its prompt; without it, about half.
     system = [f"You are the agent for stage {n} ({spec.name}) of a model bring-up run by tt-orchard.",
-              f"Phase: {phase}", "", RULES.format(run_dir=run_dir, n=n), "",
+              "", RULES.format(run_dir=run_dir, n=n), "",
               f"## Skill: {spec.skill} ({skill_path})", clip(skill, SKILL_CHARS)]
     if refs:
         system += ["", "## Related skills (read one with shell if you need it)"]
         system += [f"- {name}: {path or 'not installed on this machine'}" for name, path in refs.items()]
 
     task = PHASE_TASKS[f"{phase}-tests" if spec.tests and phase in ("prepare", "finish") else phase]
-    user = ["## Task", task.format(gate=spec.gate_file, n=n), "", "## Run"]
+    user = [f"Phase: {phase}", "", "## Task", task.format(gate=spec.gate_file, n=n), "", "## Run"]
     user += [f"- {k}: {v}" for k, v in facts.items()]
     try:
         shown_dir = stage_dir.relative_to(run_dir).as_posix()       # stage 4 of a full port runs its steps in stages/4/configs/<N>/ (issue 454)
@@ -142,8 +147,6 @@ def build_messages(*, spec: StageSpec, phase: str, run_dir, stage_dir, skill_pat
     user += [f"- stage directory: {shown_dir}"]
     if n == 4 and facts.get("required chip configurations") and spec.skill != "full-port-shrink":
         user += ["", "## Chip configurations", MESH_NOTE.format(counts=facts["required chip configurations"])]
-    user += ["", "## Ledger so far"]
-    user += [f"- {line}" for line in ledger_excerpt(entries, n)] or ["- nothing yet"]
     user += ["", "## Results of earlier stages"]
     shown = False
     for s in STAGES:
@@ -157,6 +160,9 @@ def build_messages(*, spec: StageSpec, phase: str, run_dir, stage_dir, skill_pat
             shown = True
     if not shown:
         user.append("none")
+    # The ledger excerpt grows with every notice and stage end, so it follows the long, stable results above it (issue 888).
+    user += ["", "## Ledger so far"]
+    user += [f"- {line}" for line in ledger_excerpt(entries, n)] or ["- nothing yet"]
     own = []
     if resumed and spec.marker and (stage_dir / spec.marker).is_file():
         own.append(spec.marker)

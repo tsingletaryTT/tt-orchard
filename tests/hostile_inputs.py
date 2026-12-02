@@ -1578,6 +1578,7 @@ UNREGISTERED_MODULES = (
     'audio_cli.py',
     'audio_facts.py',
     'audio_reference.py',
+    'cache_replay.py',           # json.loads of lines of a run log it reads through safeio (issue 888); a reader entry is the backlog, as for rolefit.py
     'audio_reference_env.py',
     'audio_remote.py',
     'audio_runtime.py',

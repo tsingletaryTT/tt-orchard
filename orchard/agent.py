@@ -911,6 +911,20 @@ def probe_model(endpoint: str, model: str, timeout: float = 5.0) -> bool:
                                           for m in data.get("data") or [])
 
 
+def _count(value) -> int | None:
+    """A whole, non-negative number of tokens (a bool is not one), else None."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def cached_tokens_of(usage) -> int | None:
+    """How many prompt tokens a reply says the server took from its prefix cache: `usage.prompt_tokens_details.cached_tokens`. None when the
+    reply carries no count, or one that cannot be right (not a whole number, negative, or larger than the prompt it belongs to)."""
+    details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else None
+    cached = _count(details.get("cached_tokens")) if isinstance(details, dict) else None
+    prompt = _count(usage.get("prompt_tokens")) if isinstance(usage, dict) else None
+    return cached if cached is not None and (prompt is None or cached <= prompt) else None
+
+
 def sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -976,6 +990,10 @@ class AgentStep:
         # The model turn number on every Event this step feeds the watchdog. It counts up through
         # `run` and `continue_with`, so a continuation's turns never reuse an earlier number.
         self._turn = 0
+        # Prompt tokens the server reported over this step (None until a reply reports them) and, of those, the tokens it took from its prefix
+        # cache (None until a reply says; zero is a report that nothing was reused).
+        self._prompt_tokens: int | None = None
+        self._cached_tokens: int | None = None
         # The conversation, kept on the step so `continue_with` can add to it. None until `run`.
         self.messages: list[dict] | None = None
 
@@ -1038,6 +1056,13 @@ class AgentStep:
                 self._event("evidence", name=rec["path"])
         self._seen = now
 
+    def _count_prompt(self, prompt, cached) -> None:
+        """Add one reply's prompt tokens and cached tokens to the step's totals. A figure the server did not report is not counted as zero."""
+        if _count(prompt) is not None:
+            self._prompt_tokens = (self._prompt_tokens or 0) + prompt
+        if cached is not None:
+            self._cached_tokens = (self._cached_tokens or 0) + cached
+
     def _send(self, request: dict) -> dict:
         url = self.endpoint.rstrip("/") + "/chat/completions"
         last = None
@@ -1071,7 +1096,11 @@ class AgentStep:
                 writes["edit_calls"] = self.tools.edit_calls
             if getattr(self.tools, "search_timeouts", None):
                 writes["search_timeouts"] = [dict(r) for r in self.tools.search_timeouts]
-            self.ledger.append("evidence", self.stage, what="transcript", phase=self.phase, status=status, turns=turns, **rec, **deduped, **writes)
+            # Prompt tokens sent over the step and how many of them the server took from its prefix cache (issue 888). cached_tokens is None
+            # when no reply reported a count; 0 would say the server reported that nothing was reused.
+            usage = {"prompt_tokens": self._prompt_tokens, "cached_tokens": self._cached_tokens}
+            self.ledger.append("evidence", self.stage, what="transcript", phase=self.phase, status=status, turns=turns, **rec, **deduped,
+                               **writes, **usage)
         return Outcome(status, turns, final_text, detail)
 
     @staticmethod
@@ -1317,7 +1346,9 @@ class AgentStep:
                        "received": received, "finish_reason": finish, "usage": usage,
                        "request": {k: self._sent_request[k] for k in LOGGED_SAMPLING if k in self._sent_request}})
             logged = len(messages)
-            self._event("response", input_tokens=usage.get("prompt_tokens"),
+            cached = cached_tokens_of(usage)
+            self._count_prompt(usage.get("prompt_tokens"), cached)
+            self._event("response", input_tokens=usage.get("prompt_tokens"), cached_tokens=cached,
                         output_tokens=usage.get("completion_tokens"),
                         thinking_tokens=details.get("reasoning_tokens") if isinstance(details, dict) else None,
                         text_hash=sha(content) if content else None, had_tool_call=bool(calls))

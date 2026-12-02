@@ -1556,6 +1556,24 @@ failure turn replayed prints `PASS (not checked: failures)`, and `verdict.not_ch
 the replies are inspected: when a reply still holds reasoning text (a reasoning field with text, or think tags around text; an empty `<think></think>` wrapper does not count), the summary says `thinking-off not honoured: K of N replies
 still hold reasoning` and `thinking-off` joins `not_checked`. The result records what was sent in `request`.
 
+A run-log row holds the messages added at that turn and the reply, so the test rebuilds each turn's whole prompt from the rows before it
+(issue 892; before that it sent the added messages alone). The prompt size limit counts the rebuilt prompt. A continuation or wrap-up log starts with only the new user message, so its turns have no whole prompt: they are left out of the replay and counted (`logs.partial_turns_skipped`, and a line in the summary), and `cache_replay` marks its rows as skipped.
+
+How much of a coder step's prompt a server took from its prefix cache (issue 888): each coder step's `transcript` ledger entry carries
+`prompt_tokens` and `cached_tokens` (the server's `usage.prompt_tokens_details.cached_tokens` summed over the step, null when the server
+reports none), and each response event carries `cached_tokens`. To measure a recorded stage against a server:
+
+```bash
+python3 -m orchard.cache_replay --endpoint http://127.0.0.1:8001/v1 --model <MODEL> \
+    --logs <RUNS_DIR>/stages/2/log/prepare-00126.jsonl <RUNS_DIR>/stages/2/log/finish-00140.jsonl --out cache.json
+```
+
+It rebuilds each request from the log, sends the requests of each file in order with one output token at temperature 0, and prints the cached
+share per file and in total. Options: `--request-extra JSON` (fields added to every request). The files are replayed in the order given, so the
+first request of a later file shows whether it reused the earlier file's prompt. Exit 0 done, 2 a bad option or an unreadable log. The figures
+are probes: the tool definitions are this checkout's, and the replay does not cache the recorded replies (see
+`docs/run-logs/2026-12-01-prompt-prefix.md`).
+
 ### 5.3c The prompt suite in stages 2 and 4
 
 The 32-token check compares one prompt with the CPU reference. It reads each generated token back from the text the server

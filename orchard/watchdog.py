@@ -65,6 +65,9 @@ class Event:
     # On a tool_result: True when the tool's answer was the short "unchanged since turn N" note (orchard/agent.py Tools), and `name` then
     # holds what the note is about (the file's path, or the command). False for every other event.
     deduped: bool = False
+    # On a response: how many prompt tokens the server took from its prefix cache (`usage.prompt_tokens_details.cached_tokens`), None when
+    # the server reports nothing or a count that cannot be right (issue 888).
+    cached_tokens: int | None = None
 
     def __post_init__(self):
         if self.kind not in KINDS:

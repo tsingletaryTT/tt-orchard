@@ -8,7 +8,8 @@ that HTTP status. The answer depends only on the request, so a restarted supervi
 the same conversation gets the same answer, as from a greedy server.
 
 An answer dict may carry two extra keys that are not part of the message: `finish_reason`
-(default "stop") and `completion_tokens` (default 20). `truncated()` builds a reply that ran
+(default "stop") and `completion_tokens` (default 20), and `cached_tokens` (reported as `usage.prompt_tokens_details.cached_tokens`, left out
+when absent). `truncated()` builds a reply that ran
 into max_tokens. `empty()` builds a reply with no text and no tool calls that ended normally.
 """
 from __future__ import annotations
@@ -82,10 +83,12 @@ class FakeModel:
                 answer = dict(answer)
                 reason = answer.pop("finish_reason", "stop")
                 tokens = answer.pop("completion_tokens", 20)
+                usage = {"prompt_tokens": 100 + 10 * len(request["messages"]), "completion_tokens": tokens}
+                if "cached_tokens" in answer:       # a server with a prefix cache reports how much of the prompt it reused
+                    usage["prompt_tokens_details"] = {"cached_tokens": answer.pop("cached_tokens")}
                 self._send(200, {"choices": [{"index": 0, "message": answer,
                                               "finish_reason": reason}],
-                                 "usage": {"prompt_tokens": 100 + 10 * len(request["messages"]),
-                                           "completion_tokens": tokens}})
+                                 "usage": usage})
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.endpoint = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
