@@ -351,3 +351,39 @@ def test_a_one_chip_server_that_also_holds_the_other_chip_of_its_lease_is_inside
     ctl.start(LEASE_23)
     ctl.wait_ready(60)
     assert ctl.chip_check["ok"] is True and ctl.chip_check["held"] == [2, 3] and ctl.chip_check["outside"] == []
+
+
+# ---- review of PR 894, round 4: the execution set follows the lease's own order -----------------------------------------
+
+LEASE_32 = Lease("l32", ("0000:04:00.0", "0000:03:00.0"), (3, 2), {"TT_VISIBLE_DEVICES": "0000:04:00.0,0000:03:00.0"}, ())     # listed chip 3 first
+
+
+def test_the_device_numbers_follow_the_order_the_lease_lists_its_chips(tmp_path):
+    ctl, spawned = control(ONE_CHIP, tmp_path)
+    ctl.start(LEASE_32)
+    assert spawned[0][1]["TT_LAB_DEVICES"] == "3"
+    ctl2, spawned2 = control(BUNDLE, tmp_path / "all")
+    ctl2.start(LEASE_32)
+    assert spawned2[0][1]["TT_LAB_DEVICES"] == "3,2", "the engine opens the chips in the order it is given"
+
+
+def test_a_one_chip_server_on_the_first_listed_chip_of_a_lease_passes_the_check(tmp_path):
+    ctl, _ = control(ONE_CHIP, tmp_path, holders={2: [], 3: [4321]})
+    ctl.start(LEASE_32)
+    ctl.wait_ready(60)
+    assert ctl.chip_check["ok"] is True and ctl.chip_check["expected"] == [3] and ctl.chip_check["lease"] == [2, 3]
+
+
+def test_a_one_chip_server_on_the_other_chip_of_such_a_lease_fails_the_check(tmp_path):
+    ctl, _ = control(ONE_CHIP, tmp_path, holders={2: [4321], 3: []})
+    ctl.start(LEASE_32)
+    with pytest.raises(ServerWrongChips, match=r"does not hold.*\b3\b"):
+        ctl.wait_ready(60)
+
+
+def test_an_adopted_one_chip_server_follows_the_recorded_order_too(tmp_path):
+    ctl, _ = control(ONE_CHIP, tmp_path, holders={2: [], 3: [4321]})
+    ctl.adopt({"kind": "bundle", "target": ONE_CHIP.target, "port": 20000, "pid": 4321, "pgid": 4321, "start_time": 77, "boot_id": "boot-A",
+               "dev_indices": [3, 2], "owned": True})
+    ctl.wait_ready(60)
+    assert ctl.chip_check["ok"] is True and ctl.chip_check["expected"] == [3]

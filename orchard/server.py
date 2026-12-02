@@ -655,7 +655,7 @@ class ServerControl:
             if any(self._is_this_server(p) for p in pids):
                 held.append(chip)
         leased = sorted(int(i) for i in self.dev_indices)
-        want = sorted(self._execution_set(sorted(leased)))          # the chips the server was told to open; a hold anywhere outside the lease fails
+        want = sorted(self._execution_set(self.dev_indices))        # the chips the server was told to open, in the lease's own order; a hold anywhere outside the lease fails
         outside = [c for c in held if c not in leased]
         if not outside and all(c in unreadable for c in want):
             # No list of a leased chip could be read, so nothing says which chips the server holds: not a verdict either way.
