@@ -155,3 +155,72 @@ def test_the_out_file_is_written_whole_and_a_link_at_its_path_is_replaced_not_wr
         code = cr.main(["--endpoint", fm.endpoint, "--model", "m", "--logs", str(log), "--out", str(out)])
     assert code == 0 and victim.read_text() == "keep me"
     assert not out.is_symlink() and json.loads(out.read_text())["files"][0]["requests"] == 1
+
+
+# ---- review of PR 895 ---------------------------------------------------------------------------------------------
+
+def cut_call(i):
+    return {"id": f"c{i}", "type": "function", "function": {"name": "write_file", "arguments": '{"path": "a", "content": "half a fi'}}
+
+
+def whole_call(i):
+    return {"id": f"c{i}", "type": "function", "function": {"name": "shell", "arguments": json.dumps({"command": f"ls {i}"})}}
+
+
+def test_a_reply_cut_off_inside_a_tool_call_keeps_only_the_complete_calls():
+    # The agent removes an incomplete call before it appends the reply (orchard/agent.py `call_complete`), and keeps the others.
+    capped = {"role": "assistant", "content": "", "tool_calls": [whole_call(1), cut_call(2)]}
+    log = [row(1, [SYS, USER], capped, finish_reason="length"), row(2, [tool(1)], reply(2))]
+    kept = cr.rebuild_requests(log)[1][2]
+    assert kept == {"role": "assistant", "content": "", "tool_calls": [whole_call(1)]}
+
+
+def test_a_reply_whose_only_tool_call_was_cut_off_is_not_kept():
+    capped = {"role": "assistant", "content": "", "tool_calls": [cut_call(1)]}
+    log = [row(1, [SYS, USER], capped, finish_reason="length"), row(2, [{"role": "user", "content": "nudge"}], reply(2))]
+    assert cr.rebuild_requests(log)[1] == [SYS, USER, {"role": "user", "content": "nudge"}]
+
+
+def test_a_reply_that_ended_normally_keeps_all_its_calls_even_if_an_argument_is_odd():
+    # Only a length stop can cut a call, and the agent filters only then.
+    odd = {"role": "assistant", "content": "", "tool_calls": [cut_call(1)]}
+    assert cr.rebuild_requests([row(1, [SYS, USER], odd, finish_reason="tool_calls"), row(2, [tool(1)], reply(2))])[1][2]["tool_calls"] == [cut_call(1)]
+
+
+def test_a_log_that_starts_without_its_system_message_cannot_be_rebuilt_and_is_skipped():
+    # A continuation or wrap-up log starts with only the new user message (orchard/agent.py `continue_with`).
+    cont = [row(1, [{"role": "user", "content": "wrap up"}], reply(1)), row(2, [tool(1)], reply(2))]
+    assert cr.rebuild_requests(cont) == [None, None]
+    seen = []
+    with FakeModel(lambda r: (seen.append(r), final("x"))[1]) as fm:
+        res = cr.replay(fm.endpoint, "fake", cont)
+    assert seen == [] and [r["error"] for r in res] == ["no full prompt in the log (a continuation)"] * 2
+    assert cr.summarize(res)["requests"] == 0, "a skipped row is not a request"
+
+
+def test_rows_after_a_system_message_in_a_log_that_began_without_one_are_rebuilt():
+    log = [row(1, [{"role": "user", "content": "wrap up"}], reply(1)), row(2, [SYS, USER], reply(2)), row(3, [tool(2)], reply(3))]
+    assert [None if r is None else len(r) for r in cr.rebuild_requests(log)] == [None, 2, 4]
+
+
+def test_a_reply_that_is_valid_json_but_not_an_object_is_an_error_row_and_the_replay_goes_on():
+    from orchard.canary import CanaryError
+
+    def http(url, body, timeout):
+        if len(body["messages"]) == 4:
+            raise CanaryError("returned JSON that is not an object")
+        return {"usage": {"prompt_tokens": 10}}
+
+    res = cr.replay("http://x/v1", "m", LOG, http=http)
+    assert [r["error"] is None for r in res] == [True, False, True]
+
+
+def test_a_log_name_with_a_newline_or_escape_cannot_add_lines_to_the_summary(tmp_path, capsys):
+    name = "evil\nFAKE LINE\x1b[31m.jsonl"
+    log = tmp_path / name
+    log.write_text(json.dumps(LOG[0]) + "\n")
+    with FakeModel(lambda r: final("x")) as fm:
+        code = cr.main(["--endpoint", fm.endpoint, "--model", "m", "--logs", str(log)])
+    out = capsys.readouterr().out
+    assert code == 0 and "FAKE LINE" in out and "\x1b" not in out
+    assert all(not line.startswith("FAKE LINE") for line in out.splitlines())

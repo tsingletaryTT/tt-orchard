@@ -64,3 +64,21 @@ def test_the_replay_sends_the_whole_prompt_to_the_candidate(tmp_path):
     with FakeModel(lambda r: call("shell", command="ls")) as server:
         rolefit.replay(server.endpoint, "fake", turns)
     assert [m["role"] for m in server.requests[0]["messages"]] == ["system", "user", "assistant", "tool", "assistant", "tool"]
+
+
+# ---- review of PR 895: a log that does not begin with the system message --------------------------------------------
+
+def test_turns_of_a_continuation_log_are_left_out_and_counted(tmp_path):
+    # A continuation or wrap-up log starts with the new user message only (orchard/agent.py `continue_with`); its turns have no whole prompt.
+    cont = [row(1, [{"role": "user", "content": "wrap up"}], assistant(1)), row(2, [tool(1)], assistant(2))]
+    write(tmp_path, cont)
+    scan = rolefit.scan_logs([tmp_path])
+    assert rolefit.collect_turns([tmp_path], limit=10, scan=scan) == []
+    assert scan.summary()["partial_turns_skipped"] == 2
+    assert "2 turn(s) of logs that do not begin with the system message" in scan.describe()
+
+
+def test_a_complete_log_leaves_the_count_at_zero_and_says_nothing(tmp_path):
+    write(tmp_path, three_rows())
+    scan = rolefit.scan_logs([tmp_path])
+    assert scan.summary()["partial_turns_skipped"] == 0 and scan.describe() == ""

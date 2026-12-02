@@ -1557,7 +1557,7 @@ the replies are inspected: when a reply still holds reasoning text (a reasoning 
 still hold reasoning` and `thinking-off` joins `not_checked`. The result records what was sent in `request`.
 
 A run-log row holds the messages added at that turn and the reply, so the test rebuilds each turn's whole prompt from the rows before it
-(issue 892; before that it sent the added messages alone). The prompt size limit counts the rebuilt prompt.
+(issue 892; before that it sent the added messages alone). The prompt size limit counts the rebuilt prompt. A continuation or wrap-up log starts with only the new user message, so its turns have no whole prompt: they are left out of the replay and counted (`logs.partial_turns_skipped`, and a line in the summary), and `cache_replay` marks its rows as skipped.
 
 How much of a coder step's prompt a server took from its prefix cache (issue 888): each coder step's `transcript` ledger entry carries
 `prompt_tokens` and `cached_tokens` (the server's `usage.prompt_tokens_details.cached_tokens` summed over the step, null when the server

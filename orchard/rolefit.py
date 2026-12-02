@@ -122,17 +122,24 @@ def _recorded_failure(reply: dict, finish) -> str | None:
 
 
 def _turns_from_text(text: str, source: str) -> list[Turn]:
-    """The replayable turns of one run log (a line that is not a JSON turn record is skipped).
+    return _turns_and_partial(text, source)[0]
+
+
+def _turns_and_partial(text: str, source: str) -> tuple[list[Turn], int]:
+    """(replayable turns, number of turns left out) of one run log (a line that is not a JSON turn record is skipped).
 
     A row of the log holds the messages added since the row before it, and the reply separately (orchard/agent.py `_log`), so a turn's prompt is
     rebuilt from the rows before it (issue 892; `cache_replay.rebuild_requests`). `prompt_chars` counts that whole prompt."""
     rows = cache_replay.read_rows(text)
-    turns = []
+    turns, partial = [], 0
     for row, messages in zip(rows, cache_replay.rebuild_requests(rows)):
+        if messages is None:           # a continuation or wrap-up log: its first row starts with the new user message, so there is no whole prompt
+            partial += 1
+            continue
         chars = sum(len(str(m.get("content") or "")) for m in messages if isinstance(m, dict))
         turns.append(Turn(source, row["turn"], messages, row["received"], row.get("finish_reason"), chars,
                           _recorded_failure(row["received"], row.get("finish_reason"))))
-    return turns
+    return turns, partial
 
 
 @dataclass
@@ -153,6 +160,7 @@ class LogScan:
     skipped_count: int = 0
     unreadable: list = field(default_factory=list)
     unreadable_count: int = 0
+    partial_turns_skipped: int = 0      # turns of logs that do not begin with the system message (continuation logs): no whole prompt to replay
     stopped: list = field(default_factory=list)
 
     def release_turns(self) -> None:
@@ -160,7 +168,8 @@ class LogScan:
         self.turns = []
 
     def summary(self) -> dict:
-        return {"files_read": self.files_read, "turns": self.turns_found, "skipped_count": self.skipped_count, "skipped": self.skipped,
+        return {"files_read": self.files_read, "turns": self.turns_found, "partial_turns_skipped": self.partial_turns_skipped,
+                "skipped_count": self.skipped_count, "skipped": self.skipped,
                 "unreadable_count": self.unreadable_count, "unreadable": self.unreadable, "stopped": self.stopped}
 
     def describe(self) -> str:
@@ -175,6 +184,9 @@ class LogScan:
             out.append(f"skipped {n} log {noun} ({shown}{more})")
         if self.unreadable_count:
             out.append(f"could not read {self.unreadable_count} log file(s) ({', '.join(printable(u) for u in self.unreadable)})")
+        if self.partial_turns_skipped:
+            out.append(f"left out {self.partial_turns_skipped} turn(s) of logs that do not begin with the system message "
+                       "(a continuation or wrap-up log has no whole prompt to replay)")
         out += [f"log scan stopped: {printable(reason)}" for reason in self.stopped]
         return "; ".join(out)
 
@@ -223,7 +235,9 @@ def scan_logs(dirs) -> LogScan:
                             scan.unreadable.append(f"{name}: {exc}")
                         continue
                     scan.files_read += 1
-                    found.append((parts, _turns_from_text(text, name)))
+                    turns_here, partial_here = _turns_and_partial(text, name)
+                    scan.partial_turns_skipped += partial_here
+                    found.append((parts, turns_here))
         except boundedwalk.Limit as exc:
             scan.stopped.append(f"{d} {exc}")
         except safeio.SafeReadError as exc:
