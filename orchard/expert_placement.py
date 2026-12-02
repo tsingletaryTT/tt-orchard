@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
-"""Which chip owns which routed expert, and a CPU model of the split computation (issue 723, item 3).
+"""Which chip owns which routed expert, which experts stay on the chips and which go to host memory, and CPU models of both (issues 723 and 739).
 
 A mixture-of-experts layer with hundreds of experts does not fit one chip. Expert parallelism gives each chip a subset of the experts of
 every layer. A token's router picks `top_k` experts; each chip computes the picked experts it owns for that token, and the partial outputs
@@ -17,10 +17,23 @@ This module holds the parts that need no chip:
                   chip emitter has to produce the same numbers.
   chips_touched   which chips each token needs, which sizes the cross-chip traffic.
 
-Nothing here measures speed. The generator does not write the multi-chip block yet; `orchard/plan.py` prices the split.
+For a model whose experts do not fit the chips at all (issue 739) some experts stay in host memory and the host computes them:
+
+  choose_hot      the busiest experts of one layer from its pick counts.
+  HotSet          which experts of each layer are resident on the chips, as a record (`orchard-hot-experts/1`) that the plan, a run and a port can
+                  share. It is per layer. The experts that are busy differ from layer to layer, and one set of expert ids shared by all layers keeps
+                  about half the picks a per-layer set keeps (Qwen3-Coder-Next, 25 percent of the experts: 81 percent against 40 percent;
+                  docs/run-logs/2026-12-02-hot-set-per-layer-vs-shared.md). The memory cost is the same.
+  hit_share       the share of picks a hot set keeps on the chips, from pick counts.
+  tiered_moe      the layer as it would run with some experts on the chips and the rest on the host, in torch on the CPU. A test requires the
+                  numbers of the all-resident layer.
+
+Nothing here measures speed. The generator writes the split over the chips (`orchard/port_template.py`, `_moe_experts_parallel`) and not a host path;
+`orchard/plan.py` and `orchard/tier_plan.py` price the layouts.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 
@@ -112,3 +125,170 @@ def sharded_moe(x, router, experts, top_k: int, placement: Placement, on_expert=
             partial[rows] += (w[rows] * hit[rows]).sum(-1, keepdim=True) * out
         total += partial                                            # the cross-chip reduction
     return total
+
+
+# ---- hot experts on the chips, the rest in host memory (issue 739) -------------------------------------------------------------
+
+HOT_SCHEMA = "orchard-hot-experts/1"
+MAX_EXPERTS = 65536                # the most experts one layer may have in a record
+MAX_LAYERS = 1024
+MAX_SOURCE = 200
+
+
+def _whole(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _load_ok(v) -> bool:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        return False
+    return not isinstance(v, float) or math.isfinite(v)      # finite: ok a float here, so no integer too large for one
+
+
+def choose_hot(load, n_hot: int) -> list[int]:
+    """The indices of the `n_hot` busiest experts of one layer, in index order; a tie goes to the lower index. `load[e]` is how often expert e was picked."""
+    if isinstance(load, (str, bytes)) or not isinstance(load, (list, tuple)) or not load:
+        raise PlacementError("load must be a non-empty list of pick counts")
+    if len(load) > MAX_EXPERTS:
+        raise PlacementError(f"a layer has at most {MAX_EXPERTS} experts, got {len(load)}")
+    if not all(_load_ok(v) for v in load):
+        raise PlacementError("every load must be a finite number that is not negative")
+    if not _whole(n_hot) or not 0 <= n_hot <= len(load):
+        raise PlacementError(f"the number of hot experts must be a whole number from 0 to {len(load)}, got {n_hot!r}")
+    return sorted(sorted(range(len(load)), key=lambda e: (-load[e], e))[:n_hot])
+
+
+def _counts_shape(counts) -> tuple[int, int]:
+    """(layers, experts) of `counts[layer][expert]`, refusing anything that is not a rectangle of whole, non-negative pick counts."""
+    if isinstance(counts, (str, bytes)) or not isinstance(counts, (list, tuple)) or not counts:
+        raise PlacementError("counts must be a non-empty list with one list of pick counts per layer")
+    if len(counts) > MAX_LAYERS:                       # the limits come first: nothing below sorts, sums or scans an input that is over one
+        raise PlacementError(f"counts may cover at most {MAX_LAYERS} layers, got {len(counts)}")
+    width = None
+    for layer in counts:
+        if isinstance(layer, (str, bytes)) or not isinstance(layer, (list, tuple)) or not layer:
+            raise PlacementError("each layer's counts must be a non-empty list")
+        if len(layer) > MAX_EXPERTS:
+            raise PlacementError(f"a layer may count at most {MAX_EXPERTS} experts, got {len(layer)}")
+        if width is None:
+            width = len(layer)
+        elif len(layer) != width:
+            raise PlacementError("every layer must count the same number of experts")
+        if not all(_whole(v) and v >= 0 for v in layer):
+            raise PlacementError("every pick count must be a whole number that is not negative")
+    return len(counts), width
+
+
+@dataclass(frozen=True)
+class HotSet:
+    """The experts of each layer that stay on the chips. `layers[l]` holds the expert indices of layer l, in index order."""
+    n_experts: int
+    layers: tuple
+    source: str = ""
+
+    def __post_init__(self):
+        if not _whole(self.n_experts) or not 1 <= self.n_experts <= MAX_EXPERTS:
+            raise PlacementError(f"n_experts must be a whole number from 1 to {MAX_EXPERTS}, got {self.n_experts!r}")
+        if isinstance(self.layers, (str, bytes)) or not isinstance(self.layers, (list, tuple)) or not 1 <= len(self.layers) <= MAX_LAYERS:
+            raise PlacementError(f"layers must be a list of 1 to {MAX_LAYERS} lists of expert indices")
+        fixed = []
+        for layer in self.layers:
+            if isinstance(layer, (str, bytes)) or not isinstance(layer, (list, tuple)):
+                raise PlacementError("each layer must be a list of expert indices")
+            if len(layer) > self.n_experts:          # refused for its length before any element is read: a layer cannot hold more distinct ids than there are experts
+                raise PlacementError(f"a layer names more experts than the model has ({self.n_experts})")
+            if not all(_whole(e) and 0 <= e < self.n_experts for e in layer):
+                raise PlacementError(f"every expert index must be a whole number from 0 to {self.n_experts - 1}")
+            if len(set(layer)) != len(layer):
+                raise PlacementError("a layer names an expert twice")
+            fixed.append(tuple(sorted(layer)))
+        if not isinstance(self.source, str) or len(self.source) > MAX_SOURCE or not self.source.isprintable():
+            raise PlacementError(f"source must be a line of text of at most {MAX_SOURCE} characters")
+        object.__setattr__(self, "layers", tuple(fixed))
+
+    def layer(self, index: int) -> tuple:
+        return self.layers[index]
+
+    @property
+    def uniform(self) -> bool:
+        """Whether every layer has the same hot experts (one set shared by all layers)."""
+        return all(layer == self.layers[0] for layer in self.layers)
+
+    def record(self) -> dict:
+        return {"schema": HOT_SCHEMA, "n_experts": self.n_experts, "n_layers": len(self.layers), "layers": [list(layer) for layer in self.layers],
+                "source": self.source}
+
+    @staticmethod
+    def from_record(rec) -> "HotSet":
+        if not isinstance(rec, dict) or set(rec) != {"schema", "n_experts", "n_layers", "layers", "source"}:
+            raise PlacementError("a hot-expert record is an object with schema, n_experts, n_layers, layers and source")
+        if rec["schema"] != HOT_SCHEMA:
+            raise PlacementError(f"the record's schema is {rec['schema']!r}, not {HOT_SCHEMA}")
+        layers = rec["layers"]
+        if not _whole(rec["n_layers"]) or not isinstance(layers, list) or rec["n_layers"] != len(layers):
+            raise PlacementError("n_layers must be a whole number equal to the number of layers listed")
+        return HotSet(rec["n_experts"], layers, rec["source"])
+
+    @staticmethod
+    def from_counts(counts, n_hot: int, *, shared: bool = False, source: str = "") -> "HotSet":
+        """The `n_hot` busiest experts of each layer from `counts[layer][expert]`; with `shared`, one set chosen on the counts summed over the layers
+        and used for every layer."""
+        n_layers, n_experts = _counts_shape(counts)
+        if shared:
+            total = [sum(counts[layer][e] for layer in range(n_layers)) for e in range(n_experts)]
+            one = tuple(choose_hot(total, n_hot))
+            return HotSet(n_experts, (one,) * n_layers, source)
+        return HotSet(n_experts, tuple(tuple(choose_hot(list(counts[layer]), n_hot)) for layer in range(n_layers)), source)
+
+
+def hit_share(hot: HotSet, counts):
+    """The share of the picks in `counts[layer][expert]` that fall on experts the hot set keeps on the chips, or None when there are no picks."""
+    n_layers, n_experts = _counts_shape(counts)
+    if n_layers != len(hot.layers):
+        raise PlacementError(f"the counts cover {n_layers} layers and the hot set names {len(hot.layers)} layers")
+    if n_experts != hot.n_experts:
+        raise PlacementError(f"the counts cover {n_experts} experts and the hot set {hot.n_experts} experts")
+    total = sum(sum(layer) for layer in counts)
+    if total == 0:
+        return None
+    return sum(counts[layer][e] for layer in range(n_layers) for e in hot.layers[layer]) / total
+
+
+def tiered_moe(x, router, experts, top_k: int, hot, on_expert=None):
+    """One MoE layer with the experts of `hot` on the chips and the others on the host, computed on the CPU. Same arguments and numbers as the
+    all-resident layer (`sharded_moe` with one chip): softmax router, top_k picks with weights renormalised over the picks, silu-gated expert MLP,
+    weighted sum. `on_expert(tier, expert)` is called for each expert that some token picked, with tier "chip" or "host"."""
+    import torch
+    import torch.nn.functional as F
+
+    n = len(experts)
+    if router.shape[-1] != n:
+        raise PlacementError(f"the router scores {router.shape[-1]} experts and {n} experts were given")
+    if not _whole(top_k) or not 1 <= top_k <= n:
+        raise PlacementError(f"top_k must be a whole number from 1 to {n}, got {top_k!r}")
+    if isinstance(hot, (str, bytes)):
+        raise PlacementError("the hot experts must be an iterable of expert indices, not text")
+    try:
+        hot = list(hot)               # read once: an iterator or a generator is used up by the first pass over it
+    except TypeError as exc:
+        raise PlacementError("the hot experts must be an iterable of expert indices") from exc
+    except Exception as exc:          # an iterator that fails while it is read
+        raise PlacementError(f"the hot experts could not be read: {type(exc).__name__}") from exc
+    if not all(_whole(e) and 0 <= e < n for e in hot) or len(set(hot)) != len(hot):
+        raise PlacementError(f"the hot experts must be distinct whole numbers from 0 to {n - 1}")
+    resident = set(hot)
+    probs = (x @ router).softmax(-1)
+    w, idx = probs.topk(top_k, dim=-1)
+    w = w / w.sum(-1, keepdim=True)
+    out = torch.zeros_like(x)
+    for e in range(n):
+        hit = (idx == e)
+        rows = hit.any(-1).nonzero(as_tuple=True)[0]
+        if rows.numel() == 0:
+            continue
+        if on_expert is not None:
+            on_expert("chip" if e in resident else "host", e)
+        g, u, d = experts[e]
+        xe = x[rows]
+        out[rows] += (w[rows] * hit[rows]).sum(-1, keepdim=True) * ((F.silu(xe @ g) * (xe @ u)) @ d)
+    return out

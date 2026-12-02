@@ -63,6 +63,9 @@ OTHER_TOOL_FLAGS = {
     "--width": "scripts/tiny_qwen4/make_checkpoint.py (the tiny Qwen4 rehearsal checkpoint; tests/test_tiny_qwen4_width.py)",
     "--set": "scripts/tiny_qwen4/make_checkpoint.py (a width override)",
     "--max-gb": "scripts/tiny_qwen4/make_checkpoint.py (the size limit)",
+    "--fraction": "scripts/hot_experts.py (the share of each layer's experts kept on the chips; tests/test_hot_experts_script.py)",
+    "--count": "scripts/hot_experts.py (how many experts of each layer are kept on the chips)",
+    "--shared": "scripts/hot_experts.py (one hot set for all layers)",
 }
 
 FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9-]*")
