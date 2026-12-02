@@ -39,7 +39,7 @@ def load_counts(path) -> dict:
         data = safeio.read_json(path, max_bytes=MAX_SKEW_BYTES)
     except (safeio.SafeReadError, ValueError) as exc:
         raise Refused(f"{path}: {exc}") from exc
-    if isinstance(data, dict) and "counts" in data:
+    if isinstance(data, dict) and isinstance(data.get("counts"), list):        # a text may be named "counts": only a list marks one result
         data = {str(data.get("text") or "the text"): data}
     if not isinstance(data, dict) or not data:
         raise Refused("the file is neither one skew result nor a map from a text name to a result")

@@ -195,6 +195,8 @@ class HotSet:
         for layer in self.layers:
             if isinstance(layer, (str, bytes)) or not isinstance(layer, (list, tuple)):
                 raise PlacementError("each layer must be a list of expert indices")
+            if len(layer) > self.n_experts:          # refused for its length before any element is read: a layer cannot hold more distinct ids than there are experts
+                raise PlacementError(f"a layer names more experts than the model has ({self.n_experts})")
             if not all(_whole(e) and 0 <= e < self.n_experts for e in layer):
                 raise PlacementError(f"every expert index must be a whole number from 0 to {self.n_experts - 1}")
             if len(set(layer)) != len(layer):

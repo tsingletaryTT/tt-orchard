@@ -220,3 +220,16 @@ def test_a_snapshot_that_is_not_a_non_empty_string_is_refused_without_a_tracebac
     a["snapshot"] = b["snapshot"] = snapshot
     r = run(write(tmp_path, {"docs": a, "code": b}), "--text", "docs", "--count", 2)
     assert r.returncode == 2 and "Traceback" not in r.stderr
+
+
+def test_a_streamed_file_with_a_text_named_counts_is_a_map_and_not_one_result(tmp_path):
+    # Review of PR 898, round 4: `expert_skew_stream.py` accepts any nonempty text name, including "counts". Only a `counts` that is a list marks the
+    # single-result format; a map from text names to results with one text named "counts" must still be read as a map.
+    p = write(tmp_path, {"counts": result(COUNTS_A, "counts"), "code": result(COUNTS_B, "code")})
+    r = run(p, "--count", 1, "--text", "code")
+    assert r.returncode == 0, r.stderr
+    assert "counts" in run(p, "--count", 1).stderr          # no text chosen: the names are listed, counts among them
+
+
+def test_a_single_result_still_needs_no_text_name_when_its_text_is_called_counts(tmp_path):
+    assert run(write(tmp_path, result(COUNTS_A, "counts")), "--count", 1).returncode == 0

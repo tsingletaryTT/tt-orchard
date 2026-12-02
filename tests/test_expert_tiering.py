@@ -320,3 +320,14 @@ def test_a_layer_of_exactly_the_most_experts_is_counted():
     h = ep.HotSet.from_counts([[1] * (ep.MAX_EXPERTS - 1) + [9]], 1)
     assert h.layers == ((ep.MAX_EXPERTS - 1,),) and h.n_experts == ep.MAX_EXPERTS
     assert ep.hit_share(h, [[1] * (ep.MAX_EXPERTS - 1) + [9]]) == pytest.approx(9 / (ep.MAX_EXPERTS + 8))
+
+
+def test_a_layer_longer_than_the_expert_count_is_refused_before_its_ids_are_scanned(monkeypatch):
+    # Review of PR 898, round 4: a layer cannot name more distinct experts than the model has, so a longer list is refused for its length.
+    # 70,000 copies of one valid id used to be scanned element by element, then scanned again for duplicates.
+    seen = []
+    real = ep._whole
+    monkeypatch.setattr(ep, "_whole", lambda v: seen.append(v) or real(v))
+    with pytest.raises(ep.PlacementError, match="more experts than the model has"):
+        ep.HotSet(4, ([1] * 70000,))
+    assert len(seen) < 100          # n_experts and a few more, not one call per element
