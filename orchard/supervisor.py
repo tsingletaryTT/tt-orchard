@@ -694,6 +694,14 @@ def quiet_substitute(cfg, coder: str | None, asked: str, used: str) -> bool:
             and cfg.tiers[used]["model"] == cfg.tiers[asked]["model"])
 
 
+def coder_spec(args, model: str) -> ServerSpec:
+    """The coder's server spec from the command line. `chips` is `--coder-chips` when it is positive: a board lease can hold more chips than the
+    coder uses, and a bare-metal server is told to open only the first `--coder-chips` of them (issue 887)."""
+    chips = getattr(args, "coder_chips", None)
+    return ServerSpec(target=args.coder_target, kind=args.coder_kind, port=args.coder_port, model=model, profile=args.coder_profile,
+                      image_id=args.coder_image_id, chips=chips if isinstance(chips, int) and not isinstance(chips, bool) and chips > 0 else None)
+
+
 def coder_tier(cfg, port: int) -> str:
     """The chip tier whose endpoint uses the coder's port."""
     names = [n for n, t in cfg.tiers.items()
@@ -7061,9 +7069,7 @@ def build(args, ledger, *, adapter=None, coder=None, versions=None, http=post_js
             "agent shells run as this user and could read these credential files: "
             + ", ".join(found) + ". Move them aside for the run, or pass "
             "--accept-credentials-visible to start anyway (the ledger records it)")
-    spec = ServerSpec(target=args.coder_target, kind=args.coder_kind, port=args.coder_port,
-                      model=cfg.tiers[tier]["model"], profile=args.coder_profile,
-                      image_id=args.coder_image_id)
+    spec = coder_spec(args, cfg.tiers[tier]["model"])
     if adapter is None:
         from orchard.adapters.gozer import GozerAdapter
         adapter = GozerAdapter(gozer=args.gozer)
