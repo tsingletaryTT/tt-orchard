@@ -202,7 +202,7 @@ class HotSet:
             if len(set(layer)) != len(layer):
                 raise PlacementError("a layer names an expert twice")
             fixed.append(tuple(sorted(layer)))
-        if not isinstance(self.source, str) or len(self.source) > MAX_SOURCE or any(ord(c) < 32 or ord(c) == 127 for c in self.source):
+        if not isinstance(self.source, str) or len(self.source) > MAX_SOURCE or not self.source.isprintable():
             raise PlacementError(f"source must be a line of text of at most {MAX_SOURCE} characters")
         object.__setattr__(self, "layers", tuple(fixed))
 

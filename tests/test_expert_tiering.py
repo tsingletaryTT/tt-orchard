@@ -331,3 +331,14 @@ def test_a_layer_longer_than_the_expert_count_is_refused_before_its_ids_are_scan
     with pytest.raises(ep.PlacementError, match="more experts than the model has"):
         ep.HotSet(4, ([1] * 70000,))
     assert len(seen) < 100          # n_experts and a few more, not one call per element
+
+
+@pytest.mark.parametrize("bad", ["a b", "a\u0085b", "a​b", "a\x1bb"])
+def test_a_source_with_a_line_separator_or_an_unprintable_character_is_refused(bad):
+    # Review of PR 898, round 5: only code points below 32 and 127 were refused, so Unicode line separators and invisible characters passed.
+    with pytest.raises(ep.PlacementError, match="source"):
+        ep.HotSet(2, ((0,),), bad)
+
+
+def test_a_source_in_another_script_is_kept():
+    assert ep.HotSet(2, ((0,),), "texte-français-日本語").source == "texte-français-日本語"

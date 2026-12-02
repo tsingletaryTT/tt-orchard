@@ -233,3 +233,12 @@ def test_a_streamed_file_with_a_text_named_counts_is_a_map_and_not_one_result(tm
 
 def test_a_single_result_still_needs_no_text_name_when_its_text_is_called_counts(tmp_path):
     assert run(write(tmp_path, result(COUNTS_A, "counts")), "--count", 1).returncode == 0
+
+
+def test_a_fraction_with_a_binary_rounding_error_keeps_the_whole_expert_it_names(tmp_path):
+    # Review of PR 898, round 5: 100 * 0.29 is 28.999999999999996 in floating point, so truncating it kept 28 experts for a request of 29 percent.
+    n = 100
+    p = write(tmp_path, {"docs": result([[1] * n, [1] * n])})
+    out = tmp_path / "hot.json"
+    assert run(p, "--fraction", 0.29, "--out", out).returncode == 0
+    assert [len(layer) for layer in json.loads(out.read_text())["layers"]] == [29, 29]

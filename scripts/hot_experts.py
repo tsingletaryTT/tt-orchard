@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import math
+from fractions import Fraction
 import sys
 from pathlib import Path
 
@@ -107,7 +108,7 @@ def main(argv=None) -> int:
         if a.fraction is not None:
             if not (isinstance(a.fraction, float) and math.isfinite(a.fraction) and 0 < a.fraction <= 1):      # finite: ok argparse made it a float
                 raise Refused("--fraction must be above 0 and at most 1")
-            n_hot = int(n_experts * a.fraction)
+            n_hot = math.floor(n_experts * Fraction(repr(a.fraction)))      # the decimal as typed: 100 * 0.29 is 28.999999999999996 in floating point
         else:
             n_hot = a.count
         source = (f"chosen on {model}, text {a.text[:40]}: {n_hot} of {n_experts} experts per layer, "
