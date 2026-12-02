@@ -1,0 +1,3 @@
+target = "0.9.214"
+summary = "The consistency check has a runtime tree row that flags a tt-metal tree newer than v0.80 for the pair's kernels, and by default looks at the tree the pair venv's exports name."
+kind = "feature"

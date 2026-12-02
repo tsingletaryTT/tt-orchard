@@ -24,6 +24,7 @@ and `tt_metal_tag`).
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -139,13 +140,46 @@ def _same_commit(have: str | None, want: str) -> bool:
     return bool(have) and short >= 7 and have[:short] == want.lower()[:short]
 
 
-def _tree_row(env, tree: Path | None, build_info: dict | None = None) -> Row:
-    """The hardware row. The host tt-metal tree is only named in the detail: the compiler was built against another
-    tt-metal commit (ttlang_pin.TT_METAL_REF), so the tree's own version is not what the pin describes."""
-    seen = "no readable tt-metal tree"
+NO_TREE = "no readable tt-metal tree"
+_VERSION = re.compile(r"^v(\d+)\.(\d+)(?:\.|$|-)")
+
+
+def _describe(env, tree: Path | None) -> str:
+    """`git describe` of the tt-metal tree, or NO_TREE."""
+    seen = NO_TREE
     if tree is not None and _exists(Path(tree) / ".git"):
         rc, out, _ = env.run(["git", "-C", str(tree), "describe", "--tags", "--always"], 30, ttlang_reference.git_env(env))
         seen = out.strip() if rc == 0 and out.strip() else seen
+    return seen
+
+
+def _runtime_row(env, tree: Path | None) -> Row:
+    """Can the pair's kernels be built by this tree? The compiler emits the compute API of tt-metal v0.79, which v0.81 removed, so a tree
+    newer than `ttlang_pin.RUNTIME_TREE_LAST_MINOR` fails every kernel in tt-metal's JIT build (issue 95). Not a blocking row: the
+    simulator phase needs no tree, and the hardware phase says so itself when it fails."""
+    seen = _describe(env, tree)
+    found = _VERSION.match(seen)
+    if not found:
+        why = NO_TREE if seen == NO_TREE else f"its version cannot be read from {seen!r}"
+        return Row("runtime tree", UNKNOWN, f"{why}, so it cannot be compared with the newest release the pair's kernels build on "
+                   f"(v0.{ttlang_pin.RUNTIME_TREE_LAST_MINOR})")
+    major, minor = int(found.group(1)), int(found.group(2))
+    if (major, minor) <= (0, ttlang_pin.RUNTIME_TREE_LAST_MINOR):
+        return Row("runtime tree", OK, f"the tt-metal tree is {seen}, at or below v0.{ttlang_pin.RUNTIME_TREE_LAST_MINOR}, "
+                   "the newest release the pair's kernels build on")
+    return Row("runtime tree", MISMATCH,
+               f"the tt-metal tree is {seen}, newer than v0.{ttlang_pin.RUNTIME_TREE_LAST_MINOR}: the pair's compiler emits the compute API of "
+               "tt-metal v0.79, which v0.81 removed (issue 95). Every kernel of the pair failed to build on v0.82.0-dev20261023 and ran on "
+               "v0.78.0 (2026-12-02), and tt-lang main (2026-11-23) still emits the old forms",
+               f"run the hardware phase against a tt-metal tree at v0.{ttlang_pin.RUNTIME_TREE_LAST_MINOR} or older: "
+               "`tt-orchard kernel-env --pair --apply --tt-metal-dir DIR` records DIR for the pair, or pass --tt-metal-dir DIR")
+
+
+def _tree_row(env, tree: Path | None, build_info: dict | None = None) -> Row:
+    """The hardware row. The host tt-metal tree is only named in the detail: the compiler was built against another
+    tt-metal commit (ttlang_pin.TT_METAL_REF), so the tree's own version is not what the pin describes."""
+    seen = _describe(env, tree)
+    if seen != NO_TREE:
         env.run(["git", "-C", str(tree), "rev-parse", "HEAD"], 30, ttlang_reference.git_env(env))
     pin_lang, pin_metal = ttlang_pin.HARDWARE_TTLANG_SHA, ttlang_pin.TT_METAL_REF
     if build_info is None:
@@ -177,7 +211,8 @@ def check(env, skill_dir, *, tt_metal_dir=None, references: list[dict] | None = 
     without them the check assembles them itself, in memory, from `reference_source`. `build_info` is the hardware venv's
     `ttl.build_info()`, taken by the caller under a lease; without it the hardware row is a todo."""
     return [_checkout_row(env), _simulator_row(env), _files_row(env), _skill_row(env, skill_dir),
-            _references_row(env, skill_dir, references, reference_source), _tree_row(env, tt_metal_dir, build_info)]
+            _references_row(env, skill_dir, references, reference_source), _tree_row(env, tt_metal_dir, build_info),
+            _runtime_row(env, tt_metal_dir)]
 
 
 def blocking(rows: list[Row]) -> list[Row]:
@@ -201,10 +236,27 @@ def pin_record(env) -> dict:
             "tt_metal_ref": ttlang_pin.TT_METAL_REF or ttlang_pin.TT_METAL_NOTE}
 
 
+EXPORTS_MAX_BYTES = 64 * 1024
+
+
+def _pair_tree(environ, home: Path | None) -> Path | None:
+    """The tt-metal tree the pair venv's recorded exports name (`TT_METAL_HOME` in orchard-pair-exports.sh), which is the tree its hardware
+    phase runs on. None when the pair venv has no readable, valid record or the record names no tree."""
+    from orchard import ttlang_pair
+    path = ttlang_pair.default_venv(environ, home) / ttlang_pair.EXPORTS_FILE
+    try:
+        got = ttlang_pair.parse_exports(safeio.read_bytes(path, max_bytes=EXPORTS_MAX_BYTES).decode("utf-8", errors="replace"))
+    except (safeio.SafeReadError, ValueError):
+        return None
+    value = got.get("TT_METAL_HOME")
+    return Path(value) if value and value.startswith("/") else None
+
+
 def tt_metal_dir_from(args, environ=None, home: Path | None = None) -> Path:
+    """--tt-metal-dir, else $ORCHARD_TT_METAL_DIR, else the tree the pair venv's exports name, else ~/tt-metal."""
     environ = os.environ if environ is None else environ
     flag = getattr(args, "tt_metal_dir", None)
-    return Path(flag or environ.get("ORCHARD_TT_METAL_DIR") or Path(home or Path.home()) / "tt-metal")
+    return Path(flag or environ.get("ORCHARD_TT_METAL_DIR") or _pair_tree(environ, home) or Path(home or Path.home()) / "tt-metal")
 
 
 def load_build_info(path) -> dict:

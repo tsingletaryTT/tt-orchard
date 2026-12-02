@@ -42,6 +42,12 @@ DIAGNOSTICS_SHA256 = "e3964f222cc5dc253157f97645a914f8751ab613f0fa82eb334e97046d
 # host tree's commit: the "hardware tree" consistency row compares the venv's build_info with it and only names the host tree.
 TT_METAL_REF: str | None = "0e9d200db976120c129ab0deb13aa3f6d972b723"
 TT_METAL_TAG = "v0.79.0-dev20260917"
+# The newest tt-metal minor release (0.N) whose runtime builds the kernels of this pair. The compiler emits the compute API of tt-metal v0.79
+# (`binary_op_init_common`, `pack_tile_block`, `kernel_profiler.hpp` under tt_metal/hw/inc), which tt-metal v0.81 removed or moved (issue 95).
+# Measured on a chip on 2026-12-02: all kernels of the pair failed in tt-metal's JIT build on v0.82.0-dev20261023, and all of them ran at PCC
+# 0.99999 or better on v0.78.0 (docs/run-logs/2026-12-02-ttlang-pair-runtime-trees.md). tt-lang main (3ef576bf5, 2026-11-23) still emits the
+# old forms, and no tt-metal uplift has landed there since 2026-09-17, so this limit moves only with a newer pair.
+RUNTIME_TREE_LAST_MINOR = 80
 TT_METAL_NOTE = f"tt-metal {TT_METAL_TAG} ({TT_METAL_REF[:7]}), the compiler's build tree; the host runtime is newer"
 
 # The compiler wheel of the pair, from https://pypi.eng.aws.tenstorrent.com/tt-lang/2026-10/ (public PyPI stops at 1.1.6).

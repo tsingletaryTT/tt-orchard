@@ -281,8 +281,10 @@ def check(f, skill, tree=None, **kw):
 def test_a_consistent_machine_has_no_blocking_row(tmp_path):
     f = Fake(tmp_path)
     rows = rows_by_name(check(f, make_skill(tmp_path, "0.20")))
-    assert {n: r.status for n, r in rows.items() if n != "hardware tree"} == {n: tc.OK for n in rows if n != "hardware tree"}
+    open_rows = ("hardware tree", "runtime tree")          # a lease is needed for the first; no tree was given for the second
+    assert {n: r.status for n, r in rows.items() if n not in open_rows} == {n: tc.OK for n in rows if n not in open_rows}
     assert rows["hardware tree"].status == tc.TODO and "leased run" in rows["hardware tree"].detail
+    assert rows["runtime tree"].status == tc.UNKNOWN
     assert tc.blocking(list(rows.values())) == []
 
 
@@ -1033,3 +1035,107 @@ def test_a_skill_source_that_documents_another_version_does_not_block_when_the_o
     assert blocked.status == tc.MISMATCH and blocked.blocks
     chosen = rows_by_name(tc.check(f.env, skill, references=refs, reference_source="skill"))["references"]
     assert chosen.status == tc.MISMATCH and not chosen.blocks and "--reference-source skill" in chosen.detail
+
+
+# ---- the runtime tree the pair's kernels are built by (issue 95) -----------------------------------------------------
+#
+# The compiler of the pair emits the compute API of tt-metal v0.79 (`binary_op_init_common`, `pack_tile_block`), which tt-metal v0.81 removed.
+# Measured on a chip on 2026-12-02 (docs/run-logs/2026-12-02-ttlang-pair-runtime-trees.md): every kernel of the pair fails in tt-metal's JIT
+# build on v0.82.0-dev20261023, and every one of them runs at PCC 0.99999 or better on v0.78.0.
+
+def metal_tree(tmp_path, tag, name="metal"):
+    tree = tmp_path / name
+    (tree / ".git").mkdir(parents=True)
+    return tree
+
+
+def runtime_row(tmp_path, tag):
+    f = Fake(tmp_path)
+    f.tree_ref = tag
+    return rows_by_name(check(f, make_skill(tmp_path, "0.20"), tree=metal_tree(tmp_path, tag)))["runtime tree"]
+
+
+@pytest.mark.parametrize("tag", ["v0.78.0", "v0.79.0-dev20260917", "v0.80.0", "v0.80.3-dev20261001-4-gabcdef1", "v0.66.0-dev20260123-34-g6ef4e9e5c8c"])
+def test_a_tree_at_v0_80_or_older_is_what_the_pairs_kernels_build_on(tmp_path, tag):
+    r = runtime_row(tmp_path, tag)
+    assert r.status == tc.OK and not r.blocks and tag in r.detail
+
+
+@pytest.mark.parametrize("tag", ["v0.81.0", "v0.82.0", "v0.82.0-dev20261023-70-g64bc494efdf", "v1.0.0", "v0.100.0"])
+def test_a_tree_newer_than_v0_80_is_a_mismatch_that_names_the_cause_and_the_way_out(tmp_path, tag):
+    r = runtime_row(tmp_path, tag)
+    assert r.status == tc.MISMATCH and tag in r.detail
+    assert "v0.80" in r.detail and "issue 95" in r.detail and "compute API" in r.detail
+    assert "--tt-metal-dir" in r.fix and "\n" not in r.fix
+
+
+def test_a_newer_tree_does_not_refuse_the_probe_because_the_simulator_phase_needs_no_tree(tmp_path):
+    r = runtime_row(tmp_path, "v0.82.0")
+    assert not r.blocks
+    f = Fake(tmp_path / "again")
+    f.tree_ref = "v0.82.0"
+    rows = check(f, make_skill(tmp_path / "again", "0.20"), tree=metal_tree(tmp_path / "again", "v0.82.0"))
+    assert tc.blocking(rows) == []
+
+
+@pytest.mark.parametrize("described", ["64bc494efdf", "", "not-a-version", "release-0.82"])
+def test_a_tree_whose_version_cannot_be_read_is_unknown_not_ok(tmp_path, described):
+    r = runtime_row(tmp_path, described)
+    assert r.status == tc.UNKNOWN and not r.blocks
+
+
+def test_no_readable_tree_is_unknown(tmp_path):
+    f = Fake(tmp_path)
+    r = rows_by_name(check(f, make_skill(tmp_path, "0.20")))["runtime tree"]
+    assert r.status == tc.UNKNOWN and "no readable tt-metal tree" in r.detail
+
+
+def test_the_limit_is_recorded_beside_the_pin():
+    assert ttlang_pin.RUNTIME_TREE_LAST_MINOR == 80
+
+
+# ---- which tree the check looks at by default: the one the pair's exports name ----------------------------------------
+
+def pair_home(tmp_path, tree="/trees/old"):
+    home = tmp_path / "home"
+    venv = home / ".cache" / "tt-orchard" / "ttlang-pair" / "venv"
+    venv.mkdir(parents=True)
+    (venv / "orchard-pair-exports.sh").write_text(f"export TT_METAL_HOME={tree}\nexport TT_METAL_RUNTIME_ROOT=$TT_METAL_HOME\n")
+    return home
+
+
+def args(**kw):
+    import argparse
+    return argparse.Namespace(**{"tt_metal_dir": None, **kw})
+
+
+def test_the_default_tree_is_the_one_the_pairs_exports_name(tmp_path):
+    home = pair_home(tmp_path)
+    assert tc.tt_metal_dir_from(args(), environ={}, home=home) == Path("/trees/old")
+
+
+def test_a_flag_wins_over_the_variable_and_the_variable_wins_over_the_exports(tmp_path):
+    home = pair_home(tmp_path)
+    assert tc.tt_metal_dir_from(args(tt_metal_dir="/flag"), environ={"ORCHARD_TT_METAL_DIR": "/env"}, home=home) == Path("/flag")
+    assert tc.tt_metal_dir_from(args(), environ={"ORCHARD_TT_METAL_DIR": "/env"}, home=home) == Path("/env")
+
+
+def test_without_a_pair_venv_the_default_is_still_tt_metal_in_the_home_directory(tmp_path):
+    assert tc.tt_metal_dir_from(args(), environ={}, home=tmp_path / "nohome") == tmp_path / "nohome" / "tt-metal"
+
+
+@pytest.mark.parametrize("text", ["", "export PYTHONPATH=/x\n", "export TT_METAL_HOME=$(rm -rf /)\n", "export TT_METAL_HOME=\n", "not an export\n", "export TT_METAL_HOME=relative/tt-metal\n", "export TT_METAL_HOME=~/tt-metal\n"])
+def test_an_exports_file_that_names_no_usable_tree_falls_back_to_the_home_default(tmp_path, text):
+    home = pair_home(tmp_path)
+    (home / ".cache/tt-orchard/ttlang-pair/venv/orchard-pair-exports.sh").write_text(text)
+    assert tc.tt_metal_dir_from(args(), environ={}, home=home) == home / "tt-metal"
+
+
+def test_an_oversized_or_unreadable_exports_file_falls_back_too(tmp_path):
+    home = pair_home(tmp_path)
+    path = home / ".cache/tt-orchard/ttlang-pair/venv/orchard-pair-exports.sh"
+    path.write_text("export TT_METAL_HOME=/trees/old\n" + "# pad\n" * 20000)
+    assert tc.tt_metal_dir_from(args(), environ={}, home=home) == home / "tt-metal"
+    path.unlink()
+    path.mkdir()
+    assert tc.tt_metal_dir_from(args(), environ={}, home=home) == home / "tt-metal"
