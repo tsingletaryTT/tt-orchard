@@ -1,4 +1,4 @@
 target = "0.9.213"
-summary = "Each coder step records its prompt tokens and the tokens the server took from its prefix cache, the phase moved out of the system message so every step of a stage shares it, and a replay reports the cached share of a recorded stage."
+summary = "Each coder step records its prompt tokens and the tokens the server took from its prefix cache, the phase moved out of the system message so every step of a stage shares it, a replay reports the cached share of a recorded stage, and the role-fit replay sends each recorded turn's whole prompt (issues 888 and 892)."
 pr = 895
 kind = "fix"
