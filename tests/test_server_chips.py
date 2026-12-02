@@ -237,3 +237,44 @@ def test_one_readable_leased_chip_is_enough_to_check(tmp_path):
     (tmp_path / "proc/driver/tenstorrent/3/pids").mkdir()
     ctl.wait_ready(60)
     assert ctl.chip_check["checked"] is True and ctl.chip_check["ok"] is True
+
+
+# ---- review of PR 894, round 2: an adopted server may have a recycled pid --------------------------------------------
+
+def adopted(tmp_path, *, start_time=77, boot_id="boot-A", spec=BUNDLE, holders=None):
+    """A ServerControl that took over a server from a ledger record, on a fake /proc whose pid 4321 started at 77 on boot-A."""
+    ctl, _ = control(spec, tmp_path, holders=holders if holders is not None else {2: [4321], 3: [4321]})
+    ctl.adopt({"kind": spec.kind, "target": spec.target, "port": spec.port, "pid": 4321, "pgid": 4321, "start_time": start_time,
+               "boot_id": boot_id, "dev_indices": [2, 3], "owned": True})
+    return ctl
+
+
+def test_an_adopted_server_whose_recorded_identity_matches_is_checked(tmp_path):
+    ctl = adopted(tmp_path)
+    ctl.wait_ready(60)
+    assert ctl.chip_check["checked"] is True and ctl.chip_check["held"] == [2, 3]
+
+
+@pytest.mark.parametrize("start_time,boot_id", [(99, "boot-A"), (77, "boot-B"), (None, "boot-A")])
+def test_an_adopted_server_whose_pid_may_belong_to_another_process_is_refused_not_checked(tmp_path, start_time, boot_id):
+    # The pid was reused (another start time), the box rebooted (another boot id), or no start time was recorded.
+    ctl = adopted(tmp_path, start_time=start_time, boot_id=boot_id)
+    with pytest.raises(ServerError, match="not the process orchard started") as exc:
+        ctl.wait_ready(60)
+    assert not isinstance(exc.value, ServerWrongChips), "no verdict about chips is made for a process that may be a stranger"
+    assert ctl.chip_check["checked"] is False and "identity" in ctl.chip_check["why"]
+
+
+def test_a_stranger_holding_the_chips_under_a_recycled_pid_is_not_taken_for_the_server(tmp_path):
+    # Another process now has pid 4321 and holds chip 0; without the identity check it would be counted as ours and fail the start for it.
+    ctl = adopted(tmp_path, start_time=99, holders={0: [4321], 2: [4321], 3: [4321]})
+    with pytest.raises(ServerError) as exc:
+        ctl.wait_ready(60)
+    assert not isinstance(exc.value, ServerWrongChips)
+
+
+def test_a_server_this_process_started_is_still_checked_when_its_start_time_could_not_be_read(tmp_path):
+    ctl = started(BUNDLE, tmp_path, holders={2: [4321], 3: [4321]})
+    ctl.start_time = ctl.boot_id = None              # the fresh child's /proc/<pid>/stat was unreadable at start
+    ctl.wait_ready(60)
+    assert ctl.chip_check["checked"] is True

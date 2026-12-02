@@ -619,6 +619,13 @@ class ServerControl:
         self.chip_check = None
         if self.spec.kind == "container" or not self.dev_indices or self.pid is None:
             return
+        if self.proc is None and (self.start_time is None or not self._identity_matches()):
+            # Adopted from the ledger: the recorded pid may belong to another process now (the pid was reused, or the box rebooted), and its
+            # holds would be counted as this server's. `stop` makes the same check before it signals. A server this process started has a
+            # child handle, so an unreadable stat file at its start does not stop the check.
+            self.chip_check = {"checked": False, "why": "the recorded identity (boot id and start time) of the adopted server does not match"}
+            raise ServerError(f"the recorded {self.spec.target} pid {self.pid} is not the process orchard started (start time "
+                              f"{self.start_time}, now {self.identity(self.pid)}), so the chips it holds are not checked")
         base = os.path.join(self.proc_root, "driver", "tenstorrent")
         try:
             chips = sorted(int(n) for n in os.listdir(base) if n.isdigit())
