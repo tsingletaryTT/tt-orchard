@@ -62,6 +62,7 @@ class Fake:
         (venv / "bin").mkdir(parents=True)
         (venv / "bin" / "tt-lang-sim").write_text("#!/bin/sh\n")
         self.head, self.sim, self.tree_ref, self.calls = head, sim, "v0.80.0", []
+        self.tree_refs = {}                 # a tt-metal tree path to its `git describe`, for a test that has two trees
         self.untracked, self.modified, self.git_works, self.envs = set(), set(), True, []
         self.env = ttlang_env.KEnv(src_dir=self.src, venv_dir=venv, scratch_dir=tmp_path / "scratch", run=self.run)
 
@@ -100,7 +101,8 @@ class Fake:
         if "rev-parse" in argv:
             return 0, self.head + "\n", ""
         if "describe" in argv:
-            return 0, self.tree_ref + "\n", ""
+            where = argv[argv.index("-C") + 1] if "-C" in argv else None
+            return 0, self.tree_refs.get(where, self.tree_ref) + "\n", ""
         return 1, "", "not faked"
 
 
@@ -1139,3 +1141,48 @@ def test_an_oversized_or_unreadable_exports_file_falls_back_too(tmp_path):
     path.unlink()
     path.mkdir()
     assert tc.tt_metal_dir_from(args(), environ={}, home=home) == home / "tt-metal"
+
+
+# ---- the row judges the tree the hardware phase runs on (review of PR 897) ------------------------------------------------------
+#
+# `--tt-metal-dir` names a tree to inspect. The hardware phase runs on the tree the pair venv's exports name, so a v0.78 tree passed by flag must not make the
+# row say ok while the exports still name v0.82.
+
+def two_trees(tmp_path, exports_tag, flag_tag):
+    f = Fake(tmp_path)
+    hardware, inspected = metal_tree(tmp_path, exports_tag, "hardware"), metal_tree(tmp_path, flag_tag, "inspected")
+    f.tree_refs = {str(hardware): exports_tag, str(inspected): flag_tag}
+    rows = rows_by_name(tc.check(f.env, make_skill(tmp_path, "0.20"), tt_metal_dir=inspected, hardware_tree=hardware))
+    return rows["runtime tree"]
+
+
+def test_a_tree_passed_by_flag_cannot_hide_the_tree_the_pair_runs_on(tmp_path):
+    r = two_trees(tmp_path, exports_tag="v0.82.0", flag_tag="v0.78.0")
+    assert r.status == tc.MISMATCH and "v0.82.0" in r.detail
+    assert "the pair's exports name" in r.detail and "only inspected" in r.detail
+
+
+def test_the_row_is_ok_when_the_pairs_own_tree_is_old_enough_whatever_tree_is_inspected(tmp_path):
+    r = two_trees(tmp_path, exports_tag="v0.78.0", flag_tag="v0.82.0")
+    assert r.status == tc.OK and "v0.78.0" in r.detail and "only inspected" in r.detail
+
+
+def test_the_fix_names_the_command_that_updates_the_pairs_exports_and_no_other_way(tmp_path):
+    r = two_trees(tmp_path, exports_tag="v0.82.0", flag_tag="v0.82.0")
+    assert "kernel-env --pair --apply --tt-metal-dir DIR" in r.fix and "records DIR in the pair's exports" in r.fix
+    assert "or pass" not in r.fix and "\n" not in r.fix
+
+
+def test_with_no_pair_venv_the_inspected_tree_is_judged(tmp_path):
+    f = Fake(tmp_path)
+    inspected = metal_tree(tmp_path, "v0.82.0", "inspected")
+    f.tree_refs = {str(inspected): "v0.82.0"}
+    r = rows_by_name(tc.check(f.env, make_skill(tmp_path, "0.20"), tt_metal_dir=inspected))["runtime tree"]
+    assert r.status == tc.MISMATCH and "only inspected" not in r.detail
+
+
+def test_the_hardware_tree_comes_from_the_pair_venv_exports_and_is_none_without_them(tmp_path):
+    home = pair_home(tmp_path)
+    assert tc.hardware_tree_from(environ={}, home=home) == Path("/trees/old")
+    assert tc.hardware_tree_from(environ={}, home=tmp_path / "nohome") is None
+    assert tc.hardware_tree_from(environ={"ORCHARD_TT_METAL_DIR": "/env"}, home=home) == Path("/trees/old"), "the variable names a tree to inspect, not the hardware's"

@@ -42,7 +42,7 @@ minor release below the compiler's own v0.79 base.
 ## What changed in orchard
 
 - `ttlang_pin.RUNTIME_TREE_LAST_MINOR = 80` records the limit.
-- `ttlang-consistency` has a row `runtime tree`: ok at v0.80 or older, a non-blocking mismatch above it (the simulator phase needs no tree), unknown when no version can be read.
+- `ttlang-consistency` has a row `runtime tree`: ok at v0.80 or older, a non-blocking mismatch above it (the simulator phase needs no tree), unknown when no version can be read. It judges the tree that the pair venv's exports name, because the hardware phase runs on that tree; a tree passed with `--tt-metal-dir` is only inspected, and the row says so when the two differ. The way out it names is `tt-orchard kernel-env --pair --apply --tt-metal-dir DIR`, which records DIR in the exports.
 - By default the check looks at the tree that the pair venv's exports name (`TT_METAL_HOME` in `orchard-pair-exports.sh`), and then at `~/tt-metal`. The flag and
   `ORCHARD_TT_METAL_DIR` still win.
 - On this box the pair venv's exports were rewritten for the v0.78.0 tree (old file kept beside it as `orchard-pair-exports.sh.v082-host-tree.bak`). With them,
