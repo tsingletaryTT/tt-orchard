@@ -644,14 +644,21 @@ class ServerControl:
         except OSError:
             self.chip_check = {"checked": False, "why": f"no {base}"}
             return
-        held, unreadable = [], []
+        held, unreadable, truncated = [], [], []
         for chip in chips:
             try:
                 with open(os.path.join(base, str(chip), "pids"), "rb") as f:        # hardening: ok a bounded read of a /proc file
-                    pids = [int(w) for w in f.read(READ_PIDS_BYTES).decode("utf-8", "replace").split() if w.isdigit()]
+                    raw = f.read(READ_PIDS_BYTES + 1)
             except OSError:
                 unreadable.append(chip)
                 continue
+            if len(raw) > READ_PIDS_BYTES:
+                # A list longer than the bound would be read without its tail, and the server's pid may be in the tail: a hold would be hidden.
+                # The chip is named as truncated and counted as unreadable, so it is neither taken as held nor as free.
+                truncated.append(chip)
+                unreadable.append(chip)
+                continue
+            pids = [int(w) for w in raw.decode("utf-8", "replace").split() if w.isdigit()]
             if any(self._is_this_server(p) for p in pids):
                 held.append(chip)
         leased = sorted(int(i) for i in self.dev_indices)
@@ -660,14 +667,14 @@ class ServerControl:
         if not outside and all(c in unreadable for c in want):
             # No list of a leased chip could be read, so nothing says which chips the server holds: not a verdict either way.
             self.chip_check = {"checked": False, "why": "no list of an expected chip could be read", "lease": leased, "expected": want,
-                               "held": held, "unreadable": unreadable, "outside": [], "absent": [], "holds_no_chip": not held, "ok": None}
+                               "held": held, "unreadable": unreadable, "truncated": truncated, "outside": [], "absent": [], "holds_no_chip": not held, "ok": None}
             return
         absent = [c for c in want if c not in held and c not in unreadable]
         # A bundle is a chip server, so holding no chip is a failure. A generic process server (a stand-in, a CPU server) may use no chip at all;
         # for it only a chip outside the lease, or fewer chips than the lease while it holds some, fails the start.
         if not held and self.spec.kind != "bundle":
             absent = []
-        self.chip_check = {"checked": True, "lease": leased, "expected": want, "held": held, "unreadable": unreadable,
+        self.chip_check = {"checked": True, "lease": leased, "expected": want, "held": held, "unreadable": unreadable, "truncated": truncated,
                            "outside": outside, "absent": absent, "holds_no_chip": not held, "ok": not outside and not absent}
         if self.chip_check["ok"]:
             return

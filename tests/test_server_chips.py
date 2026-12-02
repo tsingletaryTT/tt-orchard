@@ -387,3 +387,44 @@ def test_an_adopted_one_chip_server_follows_the_recorded_order_too(tmp_path):
                "dev_indices": [3, 2], "owned": True})
     ctl.wait_ready(60)
     assert ctl.chip_check["ok"] is True and ctl.chip_check["expected"] == [3]
+
+
+# ---- review of PR 894, round 5: a pid list longer than the read bound -----------------------------------------------------
+
+def long_list(tmp_path, chip, pids, monkeypatch):
+    """Make chip `chip`'s pid list longer than the read bound: filler pids first, then `pids`."""
+    from orchard import server as server_mod
+    monkeypatch.setattr(server_mod, "READ_PIDS_BYTES", 64)
+    (tmp_path / f"proc/driver/tenstorrent/{chip}/pids").write_text("".join(f"{900000 + i}\n" for i in range(30)) + "".join(f"{p}\n" for p in pids))
+
+
+def test_a_pid_list_longer_than_the_read_bound_is_not_read_as_a_list_without_the_server(tmp_path, monkeypatch):
+    # The server's pid sits after the bound. A truncated read would say the chip is not held, or hide a hold on a chip outside the lease.
+    ctl = started(BUNDLE, tmp_path, holders={0: [4321], 2: [4321], 3: [4321]})
+    long_list(tmp_path, 0, [4321], monkeypatch)
+    ctl.wait_ready(60)
+    assert ctl.chip_check["truncated"] == [0] and 0 in ctl.chip_check["unreadable"], "the chip is named, so the hold is not hidden silently"
+    assert 0 not in ctl.chip_check["held"]
+
+
+def test_a_truncated_list_of_a_leased_chip_is_not_counted_as_absent(tmp_path, monkeypatch):
+    ctl = started(BUNDLE, tmp_path, holders={2: [4321], 3: [4321]})
+    long_list(tmp_path, 3, [4321], monkeypatch)
+    ctl.wait_ready(60)
+    assert ctl.chip_check["truncated"] == [3] and ctl.chip_check["absent"] == [] and ctl.chip_check["ok"] is True
+
+
+def test_a_list_exactly_at_the_bound_is_read_whole(tmp_path, monkeypatch):
+    from orchard import server as server_mod
+    monkeypatch.setattr(server_mod, "READ_PIDS_BYTES", 12)
+    ctl = started(BUNDLE, tmp_path, holders={2: [4321], 3: [4321]})
+    (tmp_path / "proc/driver/tenstorrent/2/pids").write_text("4321\n99999\n")       # 11 bytes, under the bound of 12
+    (tmp_path / "proc/driver/tenstorrent/3/pids").write_text("4321\n999999\n")      # 12 bytes: at the bound, still whole
+    ctl.wait_ready(60)
+    assert ctl.chip_check["truncated"] == [] and ctl.chip_check["held"] == [2, 3]
+
+
+def test_the_truncation_evidence_is_present_and_empty_when_nothing_was_cut(tmp_path):
+    ctl = started(BUNDLE, tmp_path, holders={2: [4321], 3: [4321]})
+    ctl.wait_ready(60)
+    assert ctl.chip_check["truncated"] == []
