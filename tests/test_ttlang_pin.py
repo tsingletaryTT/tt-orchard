@@ -62,6 +62,7 @@ class Fake:
         (venv / "bin").mkdir(parents=True)
         (venv / "bin" / "tt-lang-sim").write_text("#!/bin/sh\n")
         self.head, self.sim, self.tree_ref, self.calls = head, sim, "v0.80.0", []
+        self.tree_refs = {}                 # a tt-metal tree path to its `git describe`, for a test that has two trees
         self.untracked, self.modified, self.git_works, self.envs = set(), set(), True, []
         self.env = ttlang_env.KEnv(src_dir=self.src, venv_dir=venv, scratch_dir=tmp_path / "scratch", run=self.run)
 
@@ -100,7 +101,8 @@ class Fake:
         if "rev-parse" in argv:
             return 0, self.head + "\n", ""
         if "describe" in argv:
-            return 0, self.tree_ref + "\n", ""
+            where = argv[argv.index("-C") + 1] if "-C" in argv else None
+            return 0, self.tree_refs.get(where, self.tree_ref) + "\n", ""
         return 1, "", "not faked"
 
 
@@ -281,8 +283,10 @@ def check(f, skill, tree=None, **kw):
 def test_a_consistent_machine_has_no_blocking_row(tmp_path):
     f = Fake(tmp_path)
     rows = rows_by_name(check(f, make_skill(tmp_path, "0.20")))
-    assert {n: r.status for n, r in rows.items() if n != "hardware tree"} == {n: tc.OK for n in rows if n != "hardware tree"}
+    open_rows = ("hardware tree", "runtime tree")          # a lease is needed for the first; no tree was given for the second
+    assert {n: r.status for n, r in rows.items() if n not in open_rows} == {n: tc.OK for n in rows if n not in open_rows}
     assert rows["hardware tree"].status == tc.TODO and "leased run" in rows["hardware tree"].detail
+    assert rows["runtime tree"].status == tc.UNKNOWN
     assert tc.blocking(list(rows.values())) == []
 
 
@@ -1033,3 +1037,218 @@ def test_a_skill_source_that_documents_another_version_does_not_block_when_the_o
     assert blocked.status == tc.MISMATCH and blocked.blocks
     chosen = rows_by_name(tc.check(f.env, skill, references=refs, reference_source="skill"))["references"]
     assert chosen.status == tc.MISMATCH and not chosen.blocks and "--reference-source skill" in chosen.detail
+
+
+# ---- the runtime tree the pair's kernels are built by (issue 95) -----------------------------------------------------
+#
+# The compiler of the pair emits the compute API of tt-metal v0.79 (`binary_op_init_common`, `pack_tile_block`), which tt-metal v0.81 removed.
+# Measured on a chip on 2026-12-02 (docs/run-logs/2026-12-02-ttlang-pair-runtime-trees.md): every kernel of the pair fails in tt-metal's JIT
+# build on v0.82.0-dev20261023, and every one of them runs at PCC 0.99999 or better on v0.78.0.
+
+def metal_tree(tmp_path, tag, name="metal"):
+    tree = tmp_path / name
+    (tree / ".git").mkdir(parents=True)
+    return tree
+
+
+def runtime_row(tmp_path, tag):
+    f = Fake(tmp_path)
+    f.tree_ref = tag
+    return rows_by_name(check(f, make_skill(tmp_path, "0.20"), tree=metal_tree(tmp_path, tag)))["runtime tree"]
+
+
+@pytest.mark.parametrize("tag", ["v0.78.0", "v0.79.0-dev20260917", "v0.80.0", "v0.80.3-dev20261001-4-gabcdef1", "v0.66.0-dev20260123-34-g6ef4e9e5c8c"])
+def test_a_tree_at_v0_80_or_older_is_what_the_pairs_kernels_build_on(tmp_path, tag):
+    r = runtime_row(tmp_path, tag)
+    assert r.status == tc.OK and not r.blocks and tag in r.detail
+
+
+@pytest.mark.parametrize("tag", ["v0.81.0", "v0.82.0", "v0.82.0-dev20261023-70-g64bc494efdf", "v1.0.0", "v0.100.0"])
+def test_a_tree_newer_than_v0_80_is_a_mismatch_that_names_the_cause_and_the_way_out(tmp_path, tag):
+    r = runtime_row(tmp_path, tag)
+    assert r.status == tc.MISMATCH and tag in r.detail
+    assert "v0.80" in r.detail and "issue 95" in r.detail and "compute API" in r.detail
+    assert "--tt-metal-dir" in r.fix and "\n" not in r.fix
+
+
+def test_a_newer_tree_does_not_refuse_the_probe_because_the_simulator_phase_needs_no_tree(tmp_path):
+    r = runtime_row(tmp_path, "v0.82.0")
+    assert not r.blocks
+    f = Fake(tmp_path / "again")
+    f.tree_ref = "v0.82.0"
+    rows = check(f, make_skill(tmp_path / "again", "0.20"), tree=metal_tree(tmp_path / "again", "v0.82.0"))
+    assert tc.blocking(rows) == []
+
+
+@pytest.mark.parametrize("described", ["64bc494efdf", "", "not-a-version", "release-0.82"])
+def test_a_tree_whose_version_cannot_be_read_is_unknown_not_ok(tmp_path, described):
+    r = runtime_row(tmp_path, described)
+    assert r.status == tc.UNKNOWN and not r.blocks
+
+
+def test_no_readable_tree_is_unknown(tmp_path):
+    f = Fake(tmp_path)
+    r = rows_by_name(check(f, make_skill(tmp_path, "0.20")))["runtime tree"]
+    assert r.status == tc.UNKNOWN and "no readable tt-metal tree" in r.detail
+
+
+def test_the_limit_is_recorded_beside_the_pin():
+    assert ttlang_pin.RUNTIME_TREE_LAST_MINOR == 80
+
+
+# ---- which tree the check looks at by default: the one the pair's exports name ----------------------------------------
+
+def pair_home(tmp_path, tree="/trees/old"):
+    home = tmp_path / "home"
+    venv = home / ".cache" / "tt-orchard" / "ttlang-pair" / "venv"
+    venv.mkdir(parents=True)
+    (venv / "orchard-pair-exports.sh").write_text(f"export TT_METAL_HOME={tree}\nexport TT_METAL_RUNTIME_ROOT=$TT_METAL_HOME\n")
+    return home
+
+
+def args(**kw):
+    import argparse
+    return argparse.Namespace(**{"tt_metal_dir": None, **kw})
+
+
+def test_the_default_tree_is_the_one_the_pairs_exports_name(tmp_path):
+    home = pair_home(tmp_path)
+    assert tc.tt_metal_dir_from(args(), environ={}, home=home) == Path("/trees/old")
+
+
+def test_a_flag_wins_over_the_variable_and_the_variable_wins_over_the_exports(tmp_path):
+    home = pair_home(tmp_path)
+    assert tc.tt_metal_dir_from(args(tt_metal_dir="/flag"), environ={"ORCHARD_TT_METAL_DIR": "/env"}, home=home) == Path("/flag")
+    assert tc.tt_metal_dir_from(args(), environ={"ORCHARD_TT_METAL_DIR": "/env"}, home=home) == Path("/env")
+
+
+def test_without_a_pair_venv_the_default_is_still_tt_metal_in_the_home_directory(tmp_path):
+    assert tc.tt_metal_dir_from(args(), environ={}, home=tmp_path / "nohome") == tmp_path / "nohome" / "tt-metal"
+
+
+@pytest.mark.parametrize("text", ["", "export PYTHONPATH=/x\n", "export TT_METAL_HOME=$(rm -rf /)\n", "export TT_METAL_HOME=\n", "not an export\n", "export TT_METAL_HOME=relative/tt-metal\n", "export TT_METAL_HOME=~/tt-metal\n"])
+def test_an_exports_file_that_names_no_usable_tree_falls_back_to_the_home_default(tmp_path, text):
+    home = pair_home(tmp_path)
+    (home / ".cache/tt-orchard/ttlang-pair/venv/orchard-pair-exports.sh").write_text(text)
+    assert tc.tt_metal_dir_from(args(), environ={}, home=home) == home / "tt-metal"
+
+
+def test_an_oversized_or_unreadable_exports_file_falls_back_too(tmp_path):
+    home = pair_home(tmp_path)
+    path = home / ".cache/tt-orchard/ttlang-pair/venv/orchard-pair-exports.sh"
+    path.write_text("export TT_METAL_HOME=/trees/old\n" + "# pad\n" * 20000)
+    assert tc.tt_metal_dir_from(args(), environ={}, home=home) == home / "tt-metal"
+    path.unlink()
+    path.mkdir()
+    assert tc.tt_metal_dir_from(args(), environ={}, home=home) == home / "tt-metal"
+
+
+# ---- the row judges the tree the hardware phase runs on (review of PR 897) ------------------------------------------------------
+#
+# `--tt-metal-dir` names a tree to inspect. The hardware phase runs on the tree the pair venv's exports name, so a v0.78 tree passed by flag must not make the
+# row say ok while the exports still name v0.82.
+
+def two_trees(tmp_path, exports_tag, flag_tag):
+    f = Fake(tmp_path)
+    hardware, inspected = metal_tree(tmp_path, exports_tag, "hardware"), metal_tree(tmp_path, flag_tag, "inspected")
+    f.tree_refs = {str(hardware): exports_tag, str(inspected): flag_tag}
+    rows = rows_by_name(tc.check(f.env, make_skill(tmp_path, "0.20"), tt_metal_dir=inspected, hardware_tree=hardware))
+    return rows["runtime tree"]
+
+
+def test_a_tree_passed_by_flag_cannot_hide_the_tree_the_pair_runs_on(tmp_path):
+    r = two_trees(tmp_path, exports_tag="v0.82.0", flag_tag="v0.78.0")
+    assert r.status == tc.MISMATCH and "v0.82.0" in r.detail
+    assert "the pair's exports name" in r.detail and "only inspected" in r.detail
+
+
+def test_the_row_is_ok_when_the_pairs_own_tree_is_old_enough_whatever_tree_is_inspected(tmp_path):
+    r = two_trees(tmp_path, exports_tag="v0.78.0", flag_tag="v0.82.0")
+    assert r.status == tc.OK and "v0.78.0" in r.detail and "only inspected" in r.detail
+
+
+def test_the_fix_names_the_command_that_updates_the_pairs_exports_and_no_other_way(tmp_path):
+    r = two_trees(tmp_path, exports_tag="v0.82.0", flag_tag="v0.82.0")
+    assert "kernel-env --pair --apply --tt-metal-dir DIR" in r.fix and "records DIR in the pair's exports" in r.fix
+    assert "or pass" not in r.fix and "\n" not in r.fix
+
+
+def test_with_no_pair_venv_the_inspected_tree_is_judged(tmp_path):
+    f = Fake(tmp_path)
+    inspected = metal_tree(tmp_path, "v0.82.0", "inspected")
+    f.tree_refs = {str(inspected): "v0.82.0"}
+    r = rows_by_name(tc.check(f.env, make_skill(tmp_path, "0.20"), tt_metal_dir=inspected))["runtime tree"]
+    assert r.status == tc.MISMATCH and "only inspected" not in r.detail
+
+
+def test_the_hardware_tree_comes_from_the_pair_venv_exports_and_is_none_without_them(tmp_path):
+    home = pair_home(tmp_path)
+    assert tc.hardware_tree_from(environ={}, home=home) == Path("/trees/old")
+    assert tc.hardware_tree_from(environ={}, home=tmp_path / "nohome") is None
+    assert tc.hardware_tree_from(environ={"ORCHARD_TT_METAL_DIR": "/env"}, home=home) == Path("/trees/old"), "the variable names a tree to inspect, not the hardware's"
+
+
+# ---- the interpreter the hardware phase selects (review of PR 897, round 2) ----------------------------------------------------
+#
+# `--shared-python` (or a fallback) replaces the pair venv for the hardware phase. The tree to judge is then the one that interpreter's own exports name, if it
+# has any; a shared venv has none, so the tree it builds on cannot be read here and the row says so instead of judging another tree.
+
+def venv_with_exports(root, tree="/trees/chosen"):
+    venv = root / "venv-x"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").write_text("#!/bin/sh\n")
+    (venv / "orchard-pair-exports.sh").write_text(f"export TT_METAL_HOME={tree}\n")
+    return venv / "bin" / "python"
+
+
+def test_the_hardware_tree_is_read_from_the_selected_interpreters_own_exports(tmp_path):
+    home = pair_home(tmp_path, "/trees/default-pair")
+    py = venv_with_exports(tmp_path, "/trees/chosen")
+    assert tc.hardware_tree_from(python=py, environ={}, home=home) == Path("/trees/chosen")
+    assert tc.hardware_tree_from(environ={}, home=home) == Path("/trees/default-pair"), "no interpreter selected: the default pair venv"
+
+
+def test_an_interpreter_without_exports_has_no_readable_tree_even_when_a_default_pair_venv_has_some(tmp_path):
+    home = pair_home(tmp_path, "/trees/default-pair")
+    shared = tmp_path / "shared" / "bin" / "python"
+    shared.parent.mkdir(parents=True)
+    shared.write_text("#!/bin/sh\n")
+    assert tc.hardware_tree_from(python=shared, environ={}, home=home) is None
+
+
+@pytest.mark.parametrize("flag_tag", ["v0.78.0", "v0.82.0", "v0.66.0"])
+def test_a_shared_interpreter_makes_the_runtime_row_unknown_whatever_tree_is_inspected(tmp_path, flag_tag):
+    f = Fake(tmp_path)
+    inspected = metal_tree(tmp_path, flag_tag, "inspected")
+    f.tree_refs = {str(inspected): flag_tag}
+    r = rows_by_name(tc.check(f.env, make_skill(tmp_path, "0.20"), tt_metal_dir=inspected, hardware_tree=None,
+                              hardware_python="/shared/venv/bin/python"))["runtime tree"]
+    assert r.status == tc.UNKNOWN and not r.blocks
+    assert "/shared/venv/bin/python" in r.detail and "no recorded exports" in r.detail and "cannot be read" in r.detail
+
+
+def test_a_pair_interpreter_with_a_tree_is_judged_on_that_tree(tmp_path):
+    f = Fake(tmp_path)
+    hw, inspected = metal_tree(tmp_path, "v0.82.0", "hardware"), metal_tree(tmp_path, "v0.78.0", "inspected")
+    f.tree_refs = {str(hw): "v0.82.0", str(inspected): "v0.78.0"}
+    r = rows_by_name(tc.check(f.env, make_skill(tmp_path, "0.20"), tt_metal_dir=inspected, hardware_tree=hw, hardware_python="/pair/venv/bin/python"))["runtime tree"]
+    assert r.status == tc.MISMATCH
+
+
+# ---- the repair command targets the pair venv that was judged (review of PR 897, round 4) ---------------------------------------
+#
+# `kernel-env --pair` repairs the default pair venv unless `--pair-venv-dir` names another one. When the row judged a selected interpreter's venv, the fix
+# must name that venv, or following it changes an unrelated pair and leaves the judged one as it was.
+
+def test_the_fix_names_the_venv_of_the_interpreter_that_was_judged(tmp_path):
+    f = Fake(tmp_path)
+    hw = metal_tree(tmp_path, "v0.82.0", "hardware")
+    f.tree_refs = {str(hw): "v0.82.0"}
+    r = rows_by_name(tc.check(f.env, make_skill(tmp_path, "0.20"), hardware_tree=hw, hardware_python="/opt/my pair/venv/bin/python"))["runtime tree"]
+    assert r.status == tc.MISMATCH
+    assert "--pair-venv-dir '/opt/my pair/venv'" in r.fix and "kernel-env --pair --apply" in r.fix and "--tt-metal-dir DIR" in r.fix
+
+
+def test_the_fix_names_no_venv_when_no_interpreter_was_selected(tmp_path):
+    r = two_trees(tmp_path, exports_tag="v0.82.0", flag_tag="v0.82.0")
+    assert "--pair-venv-dir" not in r.fix

@@ -4281,3 +4281,18 @@ def test_a_blocked_attempt_ends_the_run_so_no_later_attempt_and_no_hardware_phas
     assert code == kp.EXIT_BLOCKED and seen == [1]
     data = json.loads((tmp_path / "out" / "kernel-probe-report.json").read_text())
     assert "attempt 1" in data["header"]["stopped"] and "4242" in data["header"]["stopped"] and data["header"]["hw"] is None
+
+
+# ---- the consistency check is told which interpreter the hardware phase runs on (review of PR 897, round 2) ------------------
+
+def test_the_probe_names_the_interpreter_it_will_run_the_hardware_phase_on(tmp_path, fake_kenv, env_ready, monkeypatch):
+    seen = {}
+
+    def record(env, skill_dir, **kw):
+        seen.update(kw)
+        return []
+
+    monkeypatch.setattr(kp.ttlang_consistency, "check", record)
+    code, text = _run_probe(tmp_path, fake_kenv, shared_python="/chosen/venv/bin/python")
+    assert code == 0, text
+    assert seen["hardware_python"] == "/chosen/venv/bin/python" and seen["hardware_tree"] is None
