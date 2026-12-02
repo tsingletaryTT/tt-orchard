@@ -126,3 +126,28 @@ def test_a_log_row_with_tool_calls_that_is_not_a_list_does_not_stop_the_scan(tmp
 def test_a_reply_whose_content_is_not_text_is_read_without_stopping_the_scan(tmp_path, content):
     write(tmp_path, [row(1, [SYSTEM, USER], {"role": "assistant", "content": content}, finish="stop")])
     assert [t.turn for t in rolefit.collect_turns([tmp_path], limit=10)] in ([1], [])
+
+
+# ---- review of PR 895, round 3 -----------------------------------------------------------------------------------
+
+def test_a_chosen_turn_lets_go_of_the_shared_conversation(tmp_path):
+    # A chosen turn has its own list, so keeping the pointer into the conversation would hold the whole history for as long as the turn lives.
+    write(tmp_path, three_rows())
+    scan = rolefit.scan_logs([tmp_path])
+    turns = rolefit.collect_turns([tmp_path], limit=10, scan=scan)
+    assert all(t.prompt is None and t.messages for t in turns)
+    scan.release_turns()
+    assert scan.turns == []
+
+
+def test_materializing_twice_changes_nothing(tmp_path):
+    write(tmp_path, three_rows())
+    turns = rolefit.collect_turns([tmp_path], limit=10)
+    before = [list(t.messages) for t in turns]
+    assert [list(t.materialize().messages) for t in turns] == before
+
+
+def test_failure_turns_also_let_go_of_the_conversation(tmp_path):
+    write(tmp_path, three_rows() + [row(4, [tool(3)], {"role": "assistant", "content": ""}, finish="length")])
+    fails = rolefit.collect_failures([tmp_path])
+    assert fails and all(t.prompt is None for t in fails)

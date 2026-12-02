@@ -119,6 +119,7 @@ class Turn:
         if self.messages is None and self.prompt is not None:
             conv, length = self.prompt
             self.messages = list(conv[:length])
+            self.prompt = None        # the turn has its own list now; the pointer would keep the whole conversation (and the rows after this one) alive
         return self
 
 
