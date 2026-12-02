@@ -12,8 +12,8 @@ and checks what comes back.
 What it does, in order:
 
 1. Canary. "What is 7 times 6?" must come back with 42 (the question the coder gets on its first start).
-2. Format. It picks up to 50 recorded turns from the run logs (each log line holds the full prompt the loop
-   sent and the reply it got), spread evenly across the logs, and sends each prompt, with the loop's own
+2. Format. It picks up to 50 recorded turns from the run logs (each log row holds the messages the loop added at
+   that turn and the reply it got; a turn's prompt is rebuilt from the rows before it), spread evenly across the logs, and sends each prompt, with the loop's own
    tool definitions, to the candidate at temperature 0. A reply passes when it is a well-formed tool call
    (a known tool, JSON arguments with the required keys) or non-empty text, and was not cut off at
    max_tokens. The bar is 95 percent.
@@ -59,6 +59,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from orchard import boundedwalk, defaults, safeio, served_chat, served_verify
+from orchard import cache_replay
 from orchard.agent import TOOL_SCHEMAS
 from orchard.canary import post_json
 
@@ -121,18 +122,15 @@ def _recorded_failure(reply: dict, finish) -> str | None:
 
 
 def _turns_from_text(text: str, source: str) -> list[Turn]:
-    """The replayable turns of one run log (a line that is not a JSON turn record is skipped)."""
+    """The replayable turns of one run log (a line that is not a JSON turn record is skipped).
+
+    A row of the log holds the messages added since the row before it, and the reply separately (orchard/agent.py `_log`), so a turn's prompt is
+    rebuilt from the rows before it (issue 892; `cache_replay.rebuild_requests`). `prompt_chars` counts that whole prompt."""
+    rows = cache_replay.read_rows(text)
     turns = []
-    for line in text.splitlines():
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(row, dict) or not isinstance(row.get("sent"), list) \
-                or not isinstance(row.get("received"), dict) or not isinstance(row.get("turn"), int):
-            continue
-        chars = sum(len(str(m.get("content") or "")) for m in row["sent"] if isinstance(m, dict))
-        turns.append(Turn(source, row["turn"], row["sent"], row["received"], row.get("finish_reason"), chars,
+    for row, messages in zip(rows, cache_replay.rebuild_requests(rows)):
+        chars = sum(len(str(m.get("content") or "")) for m in messages if isinstance(m, dict))
+        turns.append(Turn(source, row["turn"], messages, row["received"], row.get("finish_reason"), chars,
                           _recorded_failure(row["received"], row.get("finish_reason"))))
     return turns
 

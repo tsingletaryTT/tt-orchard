@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 """The role-fit test (orchard/rolefit.py): can a candidate model do the agent role in this loop?
 
-It replays recorded agent turns (the run logs hold each turn's full prompt and the model's reply) against a
+It replays recorded agent turns (each log row holds the messages added at that turn and the model's reply; the
+prompt is rebuilt from the rows before it, issue 892) against a
 candidate server and judges the replies. The server here is the repo's fake model, so nothing touches a
 network or a chip."""
 import json

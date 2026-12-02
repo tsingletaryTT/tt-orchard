@@ -1,0 +1,3 @@
+target = "0.9.214"
+summary = "The role-fit replay sends each recorded turn's whole prompt, rebuilt from the run-log rows, and not the messages added at that turn."
+kind = "fix"

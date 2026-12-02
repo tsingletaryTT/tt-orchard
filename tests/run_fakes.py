@@ -343,7 +343,9 @@ def skill_named(request) -> str:
 def where(request) -> tuple[int, str]:
     system = request["messages"][0]["content"]
     n = int(re.search(r"agent for stage (\d+) ", system).group(1))
-    return n, re.search(r"^Phase: (\w+)$", system, re.M).group(1)
+    # The phase opens the user message (issue 888: the system message is the same in every phase, so a prefix cache can reuse it).
+    user = next(m["content"] for m in request["messages"] if m["role"] == "user")
+    return n, re.search(r"^Phase: (\w+)$", user, re.M).group(1)
 
 
 def bringup(request, overrides=None):
