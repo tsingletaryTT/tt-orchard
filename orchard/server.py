@@ -289,7 +289,9 @@ class ServerControl:
         env.pop("TT_LAB_DEVICES", None)          # nor a number list left in the operator's shell
         if lease is not None:
             env.update(lease.env)
-            if self.spec.kind != "container" and lease.dev_indices:
+            if self.spec.kind == "container":
+                env.pop("TT_LAB_DEVICES", None)      # a grant's env may carry it (the gozer adapter keeps every key); a container is pinned by --device-id
+            elif lease.dev_indices:
                 # A bare-metal engine reads TT_LAB_DEVICES and ignores TT_VISIBLE_DEVICES (issue 887), so the lease decides here whatever
                 # the adapter put in env. A container is pinned by `--device-id` instead.
                 env["TT_LAB_DEVICES"] = ",".join(str(i) for i in lease.dev_indices)
@@ -635,6 +637,11 @@ class ServerControl:
                 held.append(chip)
         want = sorted(int(i) for i in self.dev_indices)
         outside = [c for c in held if c not in want]
+        if not outside and all(c in unreadable for c in want):
+            # No list of a leased chip could be read, so nothing says which chips the server holds: not a verdict either way.
+            self.chip_check = {"checked": False, "why": "no list of a leased chip could be read", "lease": want, "held": held,
+                               "unreadable": unreadable, "outside": [], "absent": [], "holds_no_chip": not held, "ok": None}
+            return
         absent = [c for c in want if c not in held and c not in unreadable]
         # A bundle is a chip server, so holding no chip is a failure. A generic process server (a stand-in, a CPU server) may use no chip at all;
         # for it only a chip outside the lease, or fewer chips than the lease while it holds some, fails the start.

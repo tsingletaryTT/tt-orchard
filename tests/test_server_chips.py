@@ -200,3 +200,40 @@ def test_a_process_server_on_a_chip_outside_the_lease_is_failed(tmp_path):
     ctl.start(LEASE_23)
     with pytest.raises(ServerWrongChips, match=r"outside the lease"):
         ctl.wait_ready(60)
+
+
+# ---- review of PR 894 -------------------------------------------------------------------------------------------
+
+def test_a_container_lease_whose_env_already_carries_the_variable_does_not_pass_it_on(tmp_path):
+    # GozerAdapter._lease_from keeps every key of the grant's env, so a grant can carry TT_LAB_DEVICES; a container is pinned by --device-id.
+    ctl, _ = control(CONTAINER, tmp_path)
+    ctl.start(Lease("l23", LEASE_23.chips, (2, 3), {**LEASE_23.env, "TT_LAB_DEVICES": "2,3"}, ()))
+    sent = [c["env"] for c in ctl.run.calls if c.get("env")]
+    assert sent and all("TT_LAB_DEVICES" not in e for e in sent)
+
+
+def test_a_bundle_whose_leased_chip_lists_all_fail_to_read_is_recorded_as_not_checked(tmp_path):
+    ctl = started(BUNDLE, tmp_path, holders={2: [4321], 3: [4321]})
+    for n in (2, 3):
+        (tmp_path / f"proc/driver/tenstorrent/{n}/pids").unlink()
+        (tmp_path / f"proc/driver/tenstorrent/{n}/pids").mkdir()
+    ctl.wait_ready(60)
+    assert ctl.chip_check["checked"] is False and ctl.chip_check["ok"] is None
+    assert ctl.chip_check["unreadable"] == [2, 3] and "why" in ctl.chip_check
+
+
+def test_unreadable_leased_chips_do_not_hide_a_hold_on_a_readable_chip_outside_the_lease(tmp_path):
+    ctl = started(BUNDLE, tmp_path, holders={0: [4321], 2: [4321], 3: [4321]})
+    for n in (2, 3):
+        (tmp_path / f"proc/driver/tenstorrent/{n}/pids").unlink()
+        (tmp_path / f"proc/driver/tenstorrent/{n}/pids").mkdir()
+    with pytest.raises(ServerWrongChips, match=r"outside the lease"):
+        ctl.wait_ready(60)
+
+
+def test_one_readable_leased_chip_is_enough_to_check(tmp_path):
+    ctl = started(BUNDLE, tmp_path, holders={2: [4321], 3: [4321]})
+    (tmp_path / "proc/driver/tenstorrent/3/pids").unlink()
+    (tmp_path / "proc/driver/tenstorrent/3/pids").mkdir()
+    ctl.wait_ready(60)
+    assert ctl.chip_check["checked"] is True and ctl.chip_check["ok"] is True
