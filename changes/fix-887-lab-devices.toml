@@ -1,0 +1,3 @@
+target = "0.9.212"
+summary = "A bare-metal server is started with the leased chip numbers in TT_LAB_DEVICES, and the start fails when the server holds a different set of chips than its lease."
+kind = "fix"

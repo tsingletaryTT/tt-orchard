@@ -41,6 +41,7 @@ from orchard.defaults import (BOOT_STALL_S, CMD_TIMEOUT_S, READY_POLL_S, STANDIN
 
 KINDS = ("container", "bundle", "process")
 CURL_COULD_NOT_CONNECT = 7     # curl's exit code when nothing accepts the connection
+READ_PIDS_BYTES = 65536        # /proc/driver/tenstorrent/N/pids lists one pid per line; this bounds a hostile one
 # `tt-model stop` says so when docker had to SIGKILL and it reset the mesh itself, from a
 # throwaway container (`tt-model stop --help`). Its clean output has no such word.
 MESH_RESET_TEXT = re.compile(r"\breset", re.IGNORECASE)
@@ -83,6 +84,15 @@ class ServerNotOwned(ServerError):
 class ServerChipsHeld(ServerNotOwned):
     """`tt-model serve` refused because a container (running or stopped) holds the chips it was asked to use. It is a kind of not-owned
     refusal, so every handler that records a refusal (the park and restore path as well as the supervisor's start) persists it."""
+
+
+class ServerWrongChips(ServerError):
+    """A bare-metal server answered /health but holds a different set of chips than its lease (issue 887). The engine of a bundle that
+    reads TT_LAB_DEVICES opens the first chips it finds when the variable is missing, so a start that carries only the lease's address
+    list can land on chips another agent leased. `check` is the evidence (see ServerControl._check_chips)."""
+    def __init__(self, message: str, check: dict):
+        super().__init__(message)
+        self.check = check
 
 
 class NotReady(ServerError):
@@ -171,6 +181,16 @@ def proc_identity(pid: int, proc_root: str = "/proc") -> tuple[str | None, int] 
     return boot, start
 
 
+def proc_pgrp(pid: int, proc_root: str = "/proc") -> int | None:
+    """The process group of a pid (field 5 of /proc/<pid>/stat), or None when it cannot be read."""
+    try:
+        with open(f"{proc_root}/{pid}/stat") as f:          # hardening: ok a /proc stat file, a few hundred bytes; safeio cannot size one
+            stat = f.read()
+        return int(stat[stat.rindex(")") + 1:].split()[2])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def spawn_session(argv, env, log_path=None) -> subprocess.Popen:
     out = open(log_path, "ab") if log_path else subprocess.DEVNULL
     try:
@@ -205,6 +225,8 @@ class ServerControl:
         self.pid: int | None = None
         self.pgid: int | None = None
         self.dev_indices: tuple[int, ...] | None = None   # None: unknown, so any device counts
+        # What the chip check found after the last wait_ready of a process or bundle server (None: no check applied).
+        self.chip_check: dict | None = None
         self.start_time: int | None = None                # of the process we started or adopted
         self.boot_id: str | None = None
         # What adopt() found out about a "process" server: "unknown" (we started it, or it is not
@@ -264,13 +286,19 @@ class ServerControl:
     def _env(self, lease: Lease | None) -> dict:
         env = dict(os.environ)
         env.pop("TT_VISIBLE_DEVICES", None)      # a server without a lease sees no chip list
+        env.pop("TT_LAB_DEVICES", None)          # nor a number list left in the operator's shell
         if lease is not None:
             env.update(lease.env)
+            if self.spec.kind != "container" and lease.dev_indices:
+                # A bare-metal engine reads TT_LAB_DEVICES and ignores TT_VISIBLE_DEVICES (issue 887), so the lease decides here whatever
+                # the adapter put in env. A container is pinned by `--device-id` instead.
+                env["TT_LAB_DEVICES"] = ",".join(str(i) for i in lease.dev_indices)
         return env
 
     def start(self, lease: Lease | None) -> None:
         s = self.spec
         self.owned = None             # a new attempt: nothing is known about who owns the container yet
+        self.chip_check = None
         if s.kind == "container":
             if lease is None:
                 raise ServerError("a container server needs a lease")
@@ -561,6 +589,7 @@ class ServerControl:
             r = self.run(["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "3",
                           f"{self.spec.endpoint}/health"], self.timeout)
             if r.returncode == 0 and r.stdout.strip() == "200":
+                self._check_chips()
                 return round(self.clock() - t0, 3)
             waited = self.clock() - t0
             if watch:
@@ -576,6 +605,59 @@ class ServerControl:
             if waited >= budget_s:
                 raise NotReady(round(waited, 3), r.stderr.strip()[:300], self.log_tail() if watch else "")
             self.sleep(self.ready_poll_s)
+
+    def _check_chips(self) -> None:
+        """After /health answers, compare the chips this server holds with its lease (issue 887).
+
+        Applies to a process or bundle server started with a lease. Reads /proc/driver/tenstorrent/N/pids, which lists the pids that hold
+        chip N, and counts the pids that are the server (the pid orchard started or any process in its group: `tt-model serve` forks the
+        engine into the same group). Another process's hold on a chip is not this server's and is ignored. A box without the driver
+        directory, and a chip whose list cannot be read, are reported as not checked and never fail the start. Sets `chip_check`; raises
+        ServerWrongChips when the held set differs from the lease."""
+        self.chip_check = None
+        if self.spec.kind == "container" or not self.dev_indices or self.pid is None:
+            return
+        base = os.path.join(self.proc_root, "driver", "tenstorrent")
+        try:
+            chips = sorted(int(n) for n in os.listdir(base) if n.isdigit())
+        except OSError:
+            self.chip_check = {"checked": False, "why": f"no {base}"}
+            return
+        held, unreadable = [], []
+        for chip in chips:
+            try:
+                with open(os.path.join(base, str(chip), "pids"), "rb") as f:        # hardening: ok a bounded read of a /proc file
+                    pids = [int(w) for w in f.read(READ_PIDS_BYTES).decode("utf-8", "replace").split() if w.isdigit()]
+            except OSError:
+                unreadable.append(chip)
+                continue
+            if any(self._is_this_server(p) for p in pids):
+                held.append(chip)
+        want = sorted(int(i) for i in self.dev_indices)
+        outside = [c for c in held if c not in want]
+        absent = [c for c in want if c not in held and c not in unreadable]
+        # A bundle is a chip server, so holding no chip is a failure. A generic process server (a stand-in, a CPU server) may use no chip at all;
+        # for it only a chip outside the lease, or fewer chips than the lease while it holds some, fails the start.
+        if not held and self.spec.kind != "bundle":
+            absent = []
+        self.chip_check = {"checked": True, "lease": want, "held": held, "unreadable": unreadable,
+                           "outside": outside, "absent": absent, "holds_no_chip": not held, "ok": not outside and not absent}
+        if self.chip_check["ok"]:
+            return
+        parts = []
+        if outside:
+            parts.append(f"holds chip(s) {', '.join(map(str, outside))} outside the lease")
+        if absent:
+            parts.append(f"does not hold leased chip(s) {', '.join(map(str, absent))}")
+        raise ServerWrongChips(f"the {self.spec.target} server (pid {self.pid}) {' and '.join(parts)}: it holds "
+                               f"{held or 'no chip'}, the lease is {want}", self.chip_check)
+
+    def _is_this_server(self, pid: int) -> bool:
+        """The pid orchard started, or a process in the group it leads."""
+        if pid == self.pid:
+            return True
+        ident = proc_pgrp(pid, self.proc_root)
+        return ident is not None and ident == self.pgid
 
     def abort_stop(self, grace_s: float) -> dict:
         """Stop an abandoned boot with `tt-model stop` (SIGTERM, then docker's own grace), waiting up to `grace_s` seconds for it: a coder stop
