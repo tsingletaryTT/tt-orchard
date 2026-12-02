@@ -149,6 +149,8 @@ def choose_hot(load, n_hot: int) -> list[int]:
     """The indices of the `n_hot` busiest experts of one layer, in index order; a tie goes to the lower index. `load[e]` is how often expert e was picked."""
     if isinstance(load, (str, bytes)) or not isinstance(load, (list, tuple)) or not load:
         raise PlacementError("load must be a non-empty list of pick counts")
+    if len(load) > MAX_EXPERTS:
+        raise PlacementError(f"a layer has at most {MAX_EXPERTS} experts, got {len(load)}")
     if not all(_load_ok(v) for v in load):
         raise PlacementError("every load must be a finite number that is not negative")
     if not _whole(n_hot) or not 0 <= n_hot <= len(load):
@@ -160,10 +162,14 @@ def _counts_shape(counts) -> tuple[int, int]:
     """(layers, experts) of `counts[layer][expert]`, refusing anything that is not a rectangle of whole, non-negative pick counts."""
     if isinstance(counts, (str, bytes)) or not isinstance(counts, (list, tuple)) or not counts:
         raise PlacementError("counts must be a non-empty list with one list of pick counts per layer")
+    if len(counts) > MAX_LAYERS:                       # the limits come first: nothing below sorts, sums or scans an input that is over one
+        raise PlacementError(f"counts may cover at most {MAX_LAYERS} layers, got {len(counts)}")
     width = None
     for layer in counts:
         if isinstance(layer, (str, bytes)) or not isinstance(layer, (list, tuple)) or not layer:
             raise PlacementError("each layer's counts must be a non-empty list")
+        if len(layer) > MAX_EXPERTS:
+            raise PlacementError(f"a layer may count at most {MAX_EXPERTS} experts, got {len(layer)}")
         if width is None:
             width = len(layer)
         elif len(layer) != width:

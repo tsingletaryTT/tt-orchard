@@ -271,3 +271,52 @@ def test_an_iterator_that_fails_while_it_is_read_is_a_placement_error():
     x, router, experts = moe_inputs()
     with pytest.raises(ep.PlacementError, match="could not be read: RuntimeError"):
         ep.tiered_moe(x, router, experts, 2, broken())
+
+
+# ---- review of PR 898, round 2: the size limits come before the work they bound ---------------------------------------------------
+
+@pytest.fixture
+def no_selection(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("choose_hot ran on an input that is over a limit")
+    monkeypatch.setattr(ep, "choose_hot", boom)
+
+
+def test_a_layer_with_more_experts_than_the_limit_is_refused_before_any_selection(no_selection):
+    with pytest.raises(ep.PlacementError, match=r"at most 65536 experts"):
+        ep.HotSet.from_counts([[0] * (ep.MAX_EXPERTS + 1)], 1)
+
+
+def test_more_layers_than_the_limit_are_refused_before_any_selection(no_selection):
+    with pytest.raises(ep.PlacementError, match=r"at most 1024 layers"):
+        ep.HotSet.from_counts([[1, 2]] * (ep.MAX_LAYERS + 1), 1)
+
+
+def test_hit_share_refuses_oversized_counts_too(no_selection):
+    with pytest.raises(ep.PlacementError, match="at most"):
+        ep.hit_share(ep.HotSet(2, ((0,),)), [[0] * (ep.MAX_EXPERTS + 1)])
+    with pytest.raises(ep.PlacementError, match="at most"):
+        ep.hit_share(ep.HotSet(2, ((0,),)), [[1, 2]] * (ep.MAX_LAYERS + 1))
+
+
+def test_the_length_is_checked_before_the_elements_are_scanned():
+    # 70,000 strings: refused for their number, without a pass over them that would name the first wrong element.
+    with pytest.raises(ep.PlacementError, match="at most"):
+        ep.HotSet.from_counts([["x"] * 70000], 1)
+
+
+def test_choose_hot_refuses_a_load_longer_than_the_limit():
+    with pytest.raises(ep.PlacementError, match="at most"):
+        ep.choose_hot([1] * (ep.MAX_EXPERTS + 1), 1)
+
+
+def test_the_limits_themselves_are_allowed():
+    assert len(ep.choose_hot([1] * ep.MAX_EXPERTS, 2)) == 2
+    h = ep.HotSet.from_counts([[3, 1]] * ep.MAX_LAYERS, 1)
+    assert len(h.layers) == ep.MAX_LAYERS and h.layers[0] == (0,)
+
+
+def test_a_layer_of_exactly_the_most_experts_is_counted():
+    h = ep.HotSet.from_counts([[1] * (ep.MAX_EXPERTS - 1) + [9]], 1)
+    assert h.layers == ((ep.MAX_EXPERTS - 1,),) and h.n_experts == ep.MAX_EXPERTS
+    assert ep.hit_share(h, [[1] * (ep.MAX_EXPERTS - 1) + [9]]) == pytest.approx(9 / (ep.MAX_EXPERTS + 8))
