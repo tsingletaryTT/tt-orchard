@@ -258,7 +258,15 @@ def tiered_moe(x, router, experts, top_k: int, hot, on_expert=None):
         raise PlacementError(f"the router scores {router.shape[-1]} experts and {n} experts were given")
     if not _whole(top_k) or not 1 <= top_k <= n:
         raise PlacementError(f"top_k must be a whole number from 1 to {n}, got {top_k!r}")
-    if isinstance(hot, (str, bytes)) or not all(_whole(e) and 0 <= e < n for e in hot) or len(set(hot)) != len(list(hot)):
+    if isinstance(hot, (str, bytes)):
+        raise PlacementError("the hot experts must be an iterable of expert indices, not text")
+    try:
+        hot = list(hot)               # read once: an iterator or a generator is used up by the first pass over it
+    except TypeError as exc:
+        raise PlacementError("the hot experts must be an iterable of expert indices") from exc
+    except Exception as exc:          # an iterator that fails while it is read
+        raise PlacementError(f"the hot experts could not be read: {type(exc).__name__}") from exc
+    if not all(_whole(e) and 0 <= e < n for e in hot) or len(set(hot)) != len(hot):
         raise PlacementError(f"the hot experts must be distinct whole numbers from 0 to {n - 1}")
     resident = set(hot)
     probs = (x @ router).softmax(-1)

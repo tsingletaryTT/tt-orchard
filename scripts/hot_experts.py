@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from orchard import expert_placement as ep, safeio  # noqa: E402
 
 MAX_SKEW_BYTES = 64 * 1024 * 1024          # the largest measurement written so far is a quarter of a megabyte
+MAX_TEXT_NAME = 80
 
 
 class Refused(Exception):
@@ -42,8 +43,10 @@ def load_counts(path) -> dict:
         data = {str(data.get("text") or "the text"): data}
     if not isinstance(data, dict) or not data:
         raise Refused("the file is neither one skew result nor a map from a text name to a result")
-    out = {}
+    out, identity = {}, {}
     for name, res in data.items():
+        if not isinstance(name, str) or not 1 <= len(name) <= MAX_TEXT_NAME or not name.isprintable():
+            raise Refused(f"a text name must be 1 to {MAX_TEXT_NAME} printable characters (control characters are refused, as in {name[:20]!r})")
         if not isinstance(res, dict) or "counts" not in res:
             raise Refused(f"the result for {str(name)[:40]!r} has no counts (write the file with scripts/expert_skew.py --json or expert_skew_stream.py)")
         try:
@@ -52,7 +55,31 @@ def load_counts(path) -> dict:
             raise Refused(f"the counts for {str(name)[:40]!r}: {exc}") from exc
         model = res.get("model") if isinstance(res.get("model"), str) else "an unnamed model"
         out[str(name)] = (res["counts"], "".join(c for c in model[:60] if c.isprintable()))
+        identity[str(name)] = (res.get("model"), res.get("snapshot"))
+    _same_weights(identity)
     return out
+
+
+def _label(v) -> str:
+    return repr("".join(c for c in str(v)[:60] if c.isprintable()))
+
+
+def _same_weights(identity: dict) -> None:
+    """Results are compared with each other, and an expert index means something only for one set of weights. Several results must name the same
+    model, and when any names a snapshot every one must name the same snapshot; a shortened display label cannot show that two results share weights."""
+    if len(identity) < 2:
+        return
+    if any(not isinstance(m, str) or not m for m, _ in identity.values()):
+        raise Refused("results are compared with each other, so each must name its model (a string in `model`)")
+    if any(s is not None and (not isinstance(s, str) or not s) for _, s in identity.values()):
+        raise Refused("a `snapshot` must be a non-empty string")
+    models = {m for m, _ in identity.values()}
+    if len(models) > 1:
+        raise Refused("the file mixes models (" + ", ".join(sorted(_label(m) for m in models)) + "); an expert index of one is not an expert of another, "
+                      "so a share carried between them would mean nothing")
+    snaps = {s for _, s in identity.values()}
+    if len(snaps) > 1:               # two snapshots, or one result that names its snapshot and another that does not
+        raise Refused("the results do not all name the same model snapshot (`snapshot`), so they may not share weights")
 
 
 def main(argv=None) -> int:

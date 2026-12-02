@@ -156,3 +156,67 @@ def test_a_missing_size_says_to_give_one_of_the_two(tmp_path):
     p = write(tmp_path, {"docs": result(COUNTS_A)})
     r = run(p)
     assert r.returncode == 2 and "--fraction" in r.stderr and "--count" in r.stderr
+
+
+# ---- review of PR 898 ----------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["evil\x1b[2J", "two\nlines", "bell\x07", "tab\there", "del\x7f", "nul\x00", ""])
+def test_a_text_name_with_a_control_character_or_no_name_is_refused_even_when_it_is_not_selected(tmp_path, name):
+    p = write(tmp_path, {"docs": result(COUNTS_A), name: result(COUNTS_B, "other")})
+    r = run(p, "--text", "docs", "--count", 1)
+    assert r.returncode == 2 and "\x1b" not in r.stdout + r.stderr and "Traceback" not in r.stderr
+
+
+def test_a_text_name_that_is_too_long_is_refused(tmp_path):
+    p = write(tmp_path, {"docs": result(COUNTS_A), "x" * 81: result(COUNTS_B, "other")})
+    assert run(p, "--text", "docs", "--count", 1).returncode == 2
+
+
+def test_a_control_character_in_the_chosen_text_name_never_reaches_the_report(tmp_path):
+    p = write(tmp_path, {"a\x1b[2Jb": result(COUNTS_A)})
+    r = run(p, "--count", 1)
+    assert r.returncode == 2 and "\x1b" not in r.stdout + r.stderr
+
+
+def test_results_from_different_models_are_not_compared(tmp_path):
+    # Expert 3 of one model is not expert 3 of another: a carry-over share would be a number about nothing.
+    p = write(tmp_path, {"docs": result(COUNTS_A, model="org/model-a"), "code": result(COUNTS_B, "code", model="org/model-b")})
+    r = run(p, "--text", "docs", "--count", 2)
+    assert r.returncode == 2 and "model" in r.stderr and "org/model-a" in r.stderr and "org/model-b" in r.stderr
+
+
+def test_results_of_one_model_at_different_snapshots_are_not_compared(tmp_path):
+    a, b = result(COUNTS_A), result(COUNTS_B, "code")
+    a["snapshot"], b["snapshot"] = "a" * 40, "b" * 40
+    r = run(write(tmp_path, {"docs": a, "code": b}), "--text", "docs", "--count", 2)
+    assert r.returncode == 2 and "snapshot" in r.stderr
+
+
+def test_a_snapshot_that_only_one_result_names_cannot_show_the_same_weights(tmp_path):
+    a, b = result(COUNTS_A), result(COUNTS_B, "code")
+    a["snapshot"] = "a" * 40
+    r = run(write(tmp_path, {"docs": a, "code": b}), "--text", "docs", "--count", 2)
+    assert r.returncode == 2 and "snapshot" in r.stderr
+
+
+@pytest.mark.parametrize("model", [None, "", 5, ["a"]])
+def test_a_result_without_a_model_name_is_refused_when_it_would_be_compared_with_another(tmp_path, model):
+    a, b = result(COUNTS_A), result(COUNTS_B, "code")
+    a["model"] = model
+    r = run(write(tmp_path, {"docs": a, "code": b}), "--text", "docs", "--count", 2)
+    assert r.returncode == 2 and "model" in r.stderr
+
+
+def test_the_same_model_and_snapshot_in_every_result_is_compared(tmp_path):
+    a, b = result(COUNTS_A), result(COUNTS_B, "code")
+    a["snapshot"] = b["snapshot"] = "c" * 40
+    r = run(write(tmp_path, {"docs": a, "code": b}), "--text", "docs", "--count", 2)
+    assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("snapshot", [["x"], 5, "", {"a": 1}])
+def test_a_snapshot_that_is_not_a_non_empty_string_is_refused_without_a_traceback(tmp_path, snapshot):
+    a, b = result(COUNTS_A), result(COUNTS_B, "code")
+    a["snapshot"] = b["snapshot"] = snapshot
+    r = run(write(tmp_path, {"docs": a, "code": b}), "--text", "docs", "--count", 2)
+    assert r.returncode == 2 and "Traceback" not in r.stderr

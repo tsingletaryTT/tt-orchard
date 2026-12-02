@@ -243,3 +243,31 @@ def test_a_router_and_experts_that_disagree_are_refused():
         ep.tiered_moe(x, router, experts[:-1], 2, (0,))
     with pytest.raises(ep.PlacementError, match="top_k"):
         ep.tiered_moe(x, router, experts, 9, (0,))
+
+
+# ---- review of PR 898 ---------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("make", [lambda: iter([1, 4]), lambda: (e for e in (1, 4)), lambda: {1, 4}, lambda: [1, 4], lambda: (1, 4), lambda: range(1, 5, 3)])
+def test_the_hot_experts_may_be_any_iterable_and_are_read_once(make):
+    x, router, experts = moe_inputs()
+    ran = []
+    got = ep.tiered_moe(x, router, experts, 2, make(), on_expert=lambda tier, e: ran.append((tier, e)))
+    assert torch.allclose(got, reference(x, router, experts, 2), atol=1e-5)
+    assert all((tier == "chip") == (e in (1, 4)) for tier, e in ran), "an iterator was used up before it named the hot experts"
+    assert any(tier == "chip" for tier, _ in ran)
+
+
+@pytest.mark.parametrize("hot", [5, 1.5, None, object()])
+def test_a_hot_value_that_is_not_an_iterable_is_a_placement_error(hot):
+    x, router, experts = moe_inputs()
+    with pytest.raises(ep.PlacementError, match="must be an iterable"):
+        ep.tiered_moe(x, router, experts, 2, hot)
+
+
+def test_an_iterator_that_fails_while_it_is_read_is_a_placement_error():
+    def broken():
+        yield 1
+        raise RuntimeError("boom")
+    x, router, experts = moe_inputs()
+    with pytest.raises(ep.PlacementError, match="could not be read: RuntimeError"):
+        ep.tiered_moe(x, router, experts, 2, broken())
