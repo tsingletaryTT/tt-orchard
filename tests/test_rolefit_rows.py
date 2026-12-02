@@ -8,6 +8,8 @@ prompt, so turn 3 of a step reached the candidate as one tool message with nothi
 """
 import json
 
+import pytest
+
 from fake_model import FakeModel, call
 from orchard import rolefit
 
@@ -82,3 +84,45 @@ def test_a_complete_log_leaves_the_count_at_zero_and_says_nothing(tmp_path):
     write(tmp_path, three_rows())
     scan = rolefit.scan_logs([tmp_path])
     assert scan.summary()["partial_turns_skipped"] == 0 and scan.describe() == ""
+
+
+# ---- review of PR 895, round 2 -----------------------------------------------------------------------------------
+
+def big_call(i, chars):
+    return {"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}", "type": "function",
+                                                               "function": {"name": "write_file", "arguments": json.dumps({"path": "p", "content": "x" * chars})}}]}
+
+
+def test_the_size_limit_counts_the_arguments_of_earlier_tool_calls(tmp_path):
+    # A write_file call carries a generated file in its arguments while the message content is empty.
+    write(tmp_path, [row(1, [SYSTEM, USER], big_call(1, 40_000)), row(2, [tool(1)], assistant(2)), row(3, [tool(2)], assistant(3))])
+    assert [t.turn for t in rolefit.collect_turns([tmp_path], limit=10, max_prompt_chars=30_000)] == [1]
+
+
+def test_the_scan_does_not_copy_the_history_for_every_turn(tmp_path):
+    write(tmp_path, three_rows())
+    scan = rolefit.scan_logs([tmp_path])
+    conv0, n0 = scan.turns[0].prompt
+    conv2, n2 = scan.turns[2].prompt
+    assert conv0 is conv2 and (n0, n2) == (2, 6), "turns of one conversation share one list and name how much of it is theirs"
+    assert all(t.messages is None for t in scan.turns), "a turn's own list is made only for the turns that are chosen"
+
+
+def test_chosen_turns_get_their_own_list_and_a_later_turn_does_not_change_an_earlier_one(tmp_path):
+    write(tmp_path, three_rows())
+    turns = rolefit.collect_turns([tmp_path], limit=10)
+    assert [len(t.messages) for t in turns] == [2, 4, 6]
+    turns[0].messages.append("x")
+    assert len(turns[1].messages) == 4
+
+
+def test_a_log_row_with_tool_calls_that_is_not_a_list_does_not_stop_the_scan(tmp_path):
+    bad = {"role": "assistant", "content": "ok", "tool_calls": 7}
+    write(tmp_path, [row(1, [SYSTEM, USER], bad), row(2, [tool(1)], assistant(2))])
+    assert [t.turn for t in rolefit.collect_turns([tmp_path], limit=10)] == [1, 2]
+
+
+@pytest.mark.parametrize("content", [5, ["a"], {"a": 1}, True])
+def test_a_reply_whose_content_is_not_text_is_read_without_stopping_the_scan(tmp_path, content):
+    write(tmp_path, [row(1, [SYSTEM, USER], {"role": "assistant", "content": content}, finish="stop")])
+    assert [t.turn for t in rolefit.collect_turns([tmp_path], limit=10)] in ([1], [])

@@ -106,17 +106,27 @@ def printable(x, limit: int = SHOWN_CHARS) -> str:
 class Turn:
     source: str
     turn: int
-    messages: list
+    messages: list | None
     recorded: dict
     finish_reason: str | None
     prompt_chars: int = 0
     recorded_failure: str | None = field(default=None)
+    # A scanned turn holds (conversation, length) in place of its own list: every turn of one conversation shares the conversation's list, so a log
+    # of n rows does not hold n lists of growing length (review of PR 895). `materialize` makes the turn's own list for the turns that are chosen.
+    prompt: tuple | None = field(default=None, repr=False)
+
+    def materialize(self) -> "Turn":
+        if self.messages is None and self.prompt is not None:
+            conv, length = self.prompt
+            self.messages = list(conv[:length])
+        return self
 
 
 def _recorded_failure(reply: dict, finish) -> str | None:
     if finish == "length":
         return "truncated"
-    if not (reply.get("tool_calls") or (reply.get("content") or "").strip()):
+    content = reply.get("content")
+    if not (reply.get("tool_calls") or (content.strip() if isinstance(content, str) else content)):      # a log value: not always text
         return "empty"
     return None
 
@@ -132,13 +142,12 @@ def _turns_and_partial(text: str, source: str) -> tuple[list[Turn], int]:
     rebuilt from the rows before it (issue 892; `cache_replay.rebuild_requests`). `prompt_chars` counts that whole prompt."""
     rows = cache_replay.read_rows(text)
     turns, partial = [], 0
-    for row, messages in zip(rows, cache_replay.rebuild_requests(rows)):
-        if messages is None:           # a continuation or wrap-up log: its first row starts with the new user message, so there is no whole prompt
+    for row, conv, length, chars in cache_replay.walk(rows):
+        if conv is None:               # a continuation or wrap-up log: its first row starts with the new user message, so there is no whole prompt
             partial += 1
             continue
-        chars = sum(len(str(m.get("content") or "")) for m in messages if isinstance(m, dict))
-        turns.append(Turn(source, row["turn"], messages, row["received"], row.get("finish_reason"), chars,
-                          _recorded_failure(row["received"], row.get("finish_reason"))))
+        turns.append(Turn(source, row["turn"], None, row["received"], row.get("finish_reason"), chars,
+                          _recorded_failure(row["received"], row.get("finish_reason")), prompt=(conv, length)))
     return turns, partial
 
 
@@ -151,7 +160,7 @@ class LogScan:
     files that could not be read (too large, changed while read, no permission). `stopped` holds a reason for each folder whose walk ended
     early (missing, or past the entry or depth limit), so a reader can tell "no logs found" from "the walk did not finish".
 
-    Every turn of every log is held here with its full prompt, so a command that goes on to make requests calls `release_turns` once it has chosen
+    Every turn of every log is held here with the place of its prompt in the conversation (not a list of its own), so a command that goes on to make requests calls `release_turns` once it has chosen
     the turns to replay: the unselected ones then leave memory for the whole replay (review of PR 881, round 4). `turns_found` keeps the count."""
     turns: list = field(default_factory=list)
     turns_found: int = 0
@@ -256,16 +265,15 @@ def collect_turns(dirs, *, limit: int = 50, max_prompt_chars: int = MAX_PROMPT_C
     """Turns that worked in a live run, spread evenly across the logs, the same selection every time. `scan` reuses a scan already made."""
     scan = scan_logs(dirs) if scan is None else scan
     good = [t for t in scan.turns if t.recorded_failure is None and t.prompt_chars <= max_prompt_chars]
-    if len(good) <= limit:
-        return good
-    return [good[int(i * len(good) / limit)] for i in range(limit)]
+    chosen = good if len(good) <= limit else [good[int(i * len(good) / limit)] for i in range(limit)]
+    return [t.materialize() for t in chosen]
 
 
 def collect_failures(dirs, *, limit: int = MAX_FAILURE_TURNS, max_prompt_chars: int = MAX_PROMPT_CHARS, scan: LogScan | None = None) -> list[Turn]:
     """Recorded turns that failed live: cut off at max_tokens, or empty with no tool call. `scan` reuses a scan already made."""
     scan = scan_logs(dirs) if scan is None else scan
     bad = [t for t in scan.turns if t.recorded_failure and t.prompt_chars <= max_prompt_chars]
-    return bad[:limit]
+    return [t.materialize() for t in bad[:limit]]
 
 
 def classify(message: dict, finish) -> str:

@@ -224,3 +224,27 @@ def test_a_log_name_with_a_newline_or_escape_cannot_add_lines_to_the_summary(tmp
     out = capsys.readouterr().out
     assert code == 0 and "FAKE LINE" in out and "\x1b" not in out
     assert all(not line.startswith("FAKE LINE") for line in out.splitlines())
+
+
+# ---- review of PR 895, round 2 -------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad", [7, "x", {"a": 1}, None, [5, "y"]])
+def test_a_reply_whose_tool_calls_is_not_a_list_of_objects_does_not_stop_the_rebuild(bad):
+    odd = {"role": "assistant", "content": "text", "tool_calls": bad}
+    reqs = cr.rebuild_requests([row(1, [SYS, USER], odd), row(2, [tool(1)], reply(2))])
+    assert reqs[1][2] == {"role": "assistant", "content": "text"}, "no usable call, so the reply is its text alone"
+
+
+def test_requests_are_made_one_at_a_time_and_the_rows_are_not_all_held():
+    import inspect
+    assert inspect.isgenerator(cr.iter_requests(LOG))
+    first = next(cr.iter_requests(LOG))
+    assert first[1] == [SYS, USER]
+    assert cr.rebuild_requests(LOG) == [m for _, m in cr.iter_requests(LOG)]
+
+
+def test_the_characters_of_a_prompt_include_the_tool_call_arguments_and_names():
+    big = {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "x" * 5000}}]}
+    got = [(r["turn"], chars) for r, _, _, chars in cr.walk([row(1, [SYS, USER], big), row(2, [tool(1)], reply(2))])]
+    assert got[0][1] == len(SYS["content"]) + len(USER["content"])
+    assert got[1][1] >= got[0][1] + 5000 + len("write_file")

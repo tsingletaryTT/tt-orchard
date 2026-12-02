@@ -51,7 +51,8 @@ def _kept(row: dict) -> dict | None:
     reply and an empty reply are not added."""
     reply = row["received"]
     content = reply.get("content") if isinstance(reply.get("content"), str) else ""
-    calls = [c for c in reply.get("tool_calls") or [] if isinstance(c, dict)]
+    raw = reply.get("tool_calls")
+    calls = [c for c in raw if isinstance(c, dict)] if isinstance(raw, list) else []         # a value from the log: anything can be there
     capped = row.get("finish_reason") == "length"
     if capped and calls:
         calls = [c for c in calls if call_complete(c)]
@@ -62,25 +63,56 @@ def _kept(row: dict) -> dict | None:
     return {"role": "assistant", "content": content}
 
 
-def rebuild_requests(rows: list[dict]) -> list[list | None]:
-    """The messages of the request behind each row, in order. A row whose first message is a system message starts the conversation again.
-    A row before the first such row has no whole prompt: a continuation or wrap-up log starts with only the new user message
-    (orchard/agent.py `continue_with`), and the earlier messages are in another log. Its entry is None."""
-    messages: list | None = None
-    out: list = []
+def message_chars(message) -> int:
+    """The characters a message adds to a prompt: its text, and for an assistant message the name and arguments of each tool call (a
+    `write_file` call carries a whole generated file there while its text is empty)."""
+    if not isinstance(message, dict):
+        return 0
+    n = len(message["content"]) if isinstance(message.get("content"), str) else 0
+    calls = message.get("tool_calls")
+    for call in calls if isinstance(calls, list) else []:
+        fn = call.get("function") if isinstance(call, dict) and isinstance(call.get("function"), dict) else {}
+        args = fn.get("arguments")
+        n += len(fn["name"]) if isinstance(fn.get("name"), str) else 0
+        n += len(args) if isinstance(args, str) else len(json.dumps(args, default=str)) if args is not None else 0
+    return n
+
+
+def walk(rows: list[dict]):
+    """One pass over the rows of a log. Yields (row, conversation, length, chars) for each row: `conversation` is the list of messages of the
+    conversation the row belongs to and `length` says how many of them were sent in the row's request (the list is shared by every row of
+    the conversation and only grows, so `conversation[:length]` is the request at any later time); `chars` is the request's size from
+    `message_chars`. A row whose first message is a system message starts a new conversation. A row before the first such row has no whole
+    prompt: a continuation or wrap-up log starts with only the new user message (orchard/agent.py `continue_with`), and the earlier messages are
+    in another log. Its conversation is None."""
+    conv: list | None = None
+    chars = 0
     for row in rows:
         sent = row["sent"]
         if sent and isinstance(sent[0], dict) and sent[0].get("role") == "system":
-            messages = []
-        if messages is None:
-            out.append(None)
+            conv, chars = [], 0
+        if conv is None:
+            yield row, None, 0, 0
             continue
-        messages.extend(sent)
-        out.append(list(messages))
+        conv.extend(sent)
+        chars += sum(message_chars(m) for m in sent)
+        yield row, conv, len(conv), chars
         kept = _kept(row)
         if kept is not None:
-            messages.append(kept)
-    return out
+            conv.append(kept)
+            chars += message_chars(kept)
+
+
+def iter_requests(rows: list[dict]):
+    """(row, messages) for each row, one at a time; `messages` is a new list, or None when the row has no whole prompt. Nothing is kept
+    between rows, so a long log does not hold a copy of the history for every turn."""
+    for row, conv, length, _ in walk(rows):
+        yield row, (None if conv is None else list(conv[:length]))
+
+
+def rebuild_requests(rows: list[dict]) -> list[list | None]:
+    """The messages of the request behind each row, in order, all at once (for short logs and tests; `iter_requests` for a long one)."""
+    return [messages for _, messages in iter_requests(rows)]
 
 
 def _tokens(value) -> int | None:
@@ -91,7 +123,7 @@ def replay(endpoint: str, model: str, rows: list[dict], *, extra: dict | None = 
     """Send the rebuilt requests of one log in order. One result per request: turn, messages, prompt_tokens, cached_tokens (None when the
     server did not report one), seconds and error (None, or the reason the request failed; the replay goes on)."""
     results = []
-    for row, messages in zip(rows, rebuild_requests(rows)):
+    for row, messages in iter_requests(rows):
         if messages is None:
             results.append({"turn": row["turn"], "messages": 0, "prompt_tokens": None, "cached_tokens": None, "seconds": None, "skipped": True,
                             "error": "no full prompt in the log (a continuation)"})
