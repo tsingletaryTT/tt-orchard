@@ -67,6 +67,11 @@ HOST_MARGIN_GIB = 10.0            # choice, from the issue text (Strata's rule: 
 # The busiest-expert shares of OLMoE-1B-7B (64 experts, top 8) over 16,384 tokens of project text: the share of picks that go to the busiest 10, 25
 # and 50 percent of the experts. They are the mean over layers in docs/run-logs/2026-11-11-expert-skew-olmoe-1b-7b.json, and a test keeps them equal.
 OLMOE_SKEW = ((0.10, 0.414), (0.25, 0.606), (0.50, 0.824))
+# What a host-experts row's hit share assumes. The skew points are means over layers, so they hold when each layer keeps its own busiest experts. The
+# memory cost of a hot set shared by all layers is the same, and it keeps about half as many picks (docs/run-logs/2026-12-02-hot-set-per-layer-vs-shared.md).
+HIT_SCOPE = ("the hit share is a per-layer figure: it holds for a hot set chosen for each layer. One set of expert ids shared by all layers costs the same "
+             "memory and keeps about half as many picks on the chips (Qwen3-Coder-Next, a quarter of the experts: 81 percent against 40 percent; "
+             "docs/run-logs/2026-12-02-hot-set-per-layer-vs-shared.md). `orchard.expert_placement.HotSet` records a per-layer set")
 OLMOE_LABEL = ("estimate: the busiest-expert shares were measured on OLMoE-1B-7B (64 experts, top 8) over 16,384 tokens of project text "
                "(docs/run-logs/2026-11-11-expert-skew-olmoe-1b-7b.json); not measured for this model")
 
@@ -342,7 +347,8 @@ def place(s: Shape, other_fmt: str, expert_fmt: str, chips: int, budget: float, 
     index = s.expert_index_params * expert_b
     row = {"other_format": other_fmt, "expert_format": expert_fmt, "chips": chips, "budget_bytes_per_chip": budget,
            "always_resident_bytes": always, "expert_bytes_total": experts, "bytes_per_expert_index": index,
-           "resident_experts_per_layer": 0, "host_ram_gib": 0.0, "hit_share": None, "hit_share_label": None, "host_expert_picks_per_token": 0.0,
+           "resident_experts_per_layer": 0, "host_ram_gib": 0.0, "hit_share": None, "hit_share_label": None, "hit_share_scope": None,
+           "host_expert_picks_per_token": 0.0,
            "per_chip_bytes": None, "placement": None, "verdict": "does not fit", "why": None, "whole_layers": None,
            "tensor_parallel_note": None, "tensor_parallel_blocked": None,
            "assumed_overhead_bytes": overhead_bytes, "overhead_limit_for_chips_bytes": None}
@@ -399,7 +405,7 @@ def place(s: Shape, other_fmt: str, expert_fmt: str, chips: int, budget: float, 
     share = hit_share(kept / s.experts, skew)
     row.update(whole_layers=wl, uniform_fits_host_ram=uniform_fits, verdict="fits with host experts", placement="hot experts on chips, the rest in host memory", resident_experts_per_layer=kept,
                per_chip_bytes=always + kept * index / chips, host_ram_gib=host_gib, hit_share=share,
-               hit_share_label=(OLMOE_LABEL if skew_source is None else f"estimate: {skew_source}"),
+               hit_share_label=(OLMOE_LABEL if skew_source is None else f"estimate: {skew_source}"), hit_share_scope=HIT_SCOPE,
                host_expert_picks_per_token=s.top_k * s.moe_layers * (1 - share))
     return row
 
@@ -624,6 +630,9 @@ def render(res: dict) -> str:
     lines.append("")
     if label:
         lines.append(f"hit share: {label}")
+        scope = next((r["hit_share_scope"] for r in res["rows"] if r.get("hit_share_scope")), None)
+        if scope:
+            lines.append(scope[0].upper() + scope[1:])
     for r in res["rows"]:
         if r["why"]:
             lines.append(f"{r['name']}, {r['chips']} chip(s): {r['why']}")

@@ -572,3 +572,46 @@ def test_the_real_flash_next_config_names_every_feature_the_count_leaves_out():
     text = " ".join(tier_plan.caveats(FLASH_NEXT))
     for word in ("hyper-connections", "indexer", "n-gram embedding", "multi-token-prediction", "vision"):
         assert word in text, word
+
+
+# ---- what the hit share assumes (issue 739): a hot set chosen for each layer -------------------------------------------------
+
+def test_a_host_experts_row_says_its_hit_share_holds_for_a_hot_set_chosen_for_each_layer():
+    r = place(2, 150000)                                   # half the experts resident
+    assert r["verdict"] == "fits with host experts"
+    scope = r["hit_share_scope"]
+    assert "each layer" in scope and "shared by all layers" in scope and "81 percent against 40 percent" in scope
+    assert "2026-12-02-hot-set-per-layer-vs-shared" in scope and "HotSet" in scope
+
+
+def test_a_row_without_host_experts_has_no_scope_note():
+    r = place(2, 10 ** 12)
+    assert r["hit_share"] == 1.0 or r["hit_share_label"] is None
+    assert r.get("hit_share_scope") is None
+
+
+def test_the_rendered_plan_prints_the_scope_once_under_the_hit_share_line():
+    cfg = dict(CFG, hidden_size=4096, moe_intermediate_size=2048, intermediate_size=2048, num_experts=256, num_hidden_layers=40, vocab_size=150000,
+               num_attention_heads=32, num_key_value_heads=8, head_dim=128)
+    res = tier_plan.plan(cfg, chips_list=(1, 2, 4), chip_gib=32.0, reserve_gib=3.0, kv_gib=4.0, host_free_gib=200.0)
+    assert any(r["verdict"] == "fits with host experts" for r in res["rows"])
+    text = tier_plan.render(res)
+    assert text.count("hot set chosen for each layer") == 1
+    lines = text.splitlines()
+    at = next(i for i, ln in enumerate(lines) if ln.startswith("hit share:"))
+    assert "hot set chosen for each layer" in lines[at + 1]
+
+
+def test_a_plan_with_no_host_experts_row_prints_no_scope_line():
+    res = tier_plan.plan(dict(CFG), chips_list=(2,), chip_gib=32.0, reserve_gib=3.0, kv_gib=4.0)
+    assert not any(r["verdict"] == "fits with host experts" for r in res["rows"])
+    assert "hot set chosen for each layer" not in tier_plan.render(res)
+
+
+def test_the_cli_usage_text_names_every_option_of_the_plan_command():
+    from orchard import cli
+    options = {o for a in tier_plan.parser(add_help=False)._actions for o in a.option_strings if o.startswith("--")}
+    assert {"--skew-file", "--skew-text", "--skew", "--host-free-gib"} <= options
+    # The --fidelity-* options are the ones `plan` takes (weights_plan.add_fidelity_arguments); README section "tier-plan" documents them there.
+    missing = sorted(o for o in options if not o.startswith("--fidelity-") and o not in cli.__doc__)
+    assert missing == []
