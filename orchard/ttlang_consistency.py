@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -166,6 +167,8 @@ def _runtime_row(env, tree: Path | None, hardware_tree: Path | None = None, hard
     judged = hardware_tree if hardware_tree is not None else tree
     only = " The tree passed with --tt-metal-dir is only inspected: the hardware phase runs on the tree the pair's exports name." \
         if hardware_tree is not None and tree is not None and Path(hardware_tree) != Path(tree) else ""
+    # `kernel-env --pair` repairs the default pair venv unless told which one, so a selected interpreter's venv is named in the fix.
+    venv = f" --pair-venv-dir {shlex.quote(str(Path(hardware_python).parent.parent))}" if hardware_python is not None else ""
     seen = _describe(env, judged)
     found = _VERSION.match(seen)
     if not found:
@@ -181,7 +184,7 @@ def _runtime_row(env, tree: Path | None, hardware_tree: Path | None = None, hard
                "tt-metal v0.79, which v0.81 removed (issue 95). Every kernel of the pair failed to build on v0.82.0-dev20261023 and ran on "
                "v0.78.0 (2026-12-02), and tt-lang main (2026-11-23) still emits the old forms." + only,
                f"point the pair at a tt-metal tree at v0.{ttlang_pin.RUNTIME_TREE_LAST_MINOR} or older: "
-               "`tt-orchard kernel-env --pair --apply --tt-metal-dir DIR` records DIR in the pair's exports")
+               f"`tt-orchard kernel-env --pair --apply{venv} --tt-metal-dir DIR` records DIR in the pair's exports")
 
 
 def _tree_row(env, tree: Path | None, build_info: dict | None = None) -> Row:

@@ -1233,3 +1233,22 @@ def test_a_pair_interpreter_with_a_tree_is_judged_on_that_tree(tmp_path):
     f.tree_refs = {str(hw): "v0.82.0", str(inspected): "v0.78.0"}
     r = rows_by_name(tc.check(f.env, make_skill(tmp_path, "0.20"), tt_metal_dir=inspected, hardware_tree=hw, hardware_python="/pair/venv/bin/python"))["runtime tree"]
     assert r.status == tc.MISMATCH
+
+
+# ---- the repair command targets the pair venv that was judged (review of PR 897, round 4) ---------------------------------------
+#
+# `kernel-env --pair` repairs the default pair venv unless `--pair-venv-dir` names another one. When the row judged a selected interpreter's venv, the fix
+# must name that venv, or following it changes an unrelated pair and leaves the judged one as it was.
+
+def test_the_fix_names_the_venv_of_the_interpreter_that_was_judged(tmp_path):
+    f = Fake(tmp_path)
+    hw = metal_tree(tmp_path, "v0.82.0", "hardware")
+    f.tree_refs = {str(hw): "v0.82.0"}
+    r = rows_by_name(tc.check(f.env, make_skill(tmp_path, "0.20"), hardware_tree=hw, hardware_python="/opt/my pair/venv/bin/python"))["runtime tree"]
+    assert r.status == tc.MISMATCH
+    assert "--pair-venv-dir '/opt/my pair/venv'" in r.fix and "kernel-env --pair --apply" in r.fix and "--tt-metal-dir DIR" in r.fix
+
+
+def test_the_fix_names_no_venv_when_no_interpreter_was_selected(tmp_path):
+    r = two_trees(tmp_path, exports_tag="v0.82.0", flag_tag="v0.82.0")
+    assert "--pair-venv-dir" not in r.fix
