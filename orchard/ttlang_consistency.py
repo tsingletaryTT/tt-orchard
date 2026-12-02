@@ -153,11 +153,16 @@ def _describe(env, tree: Path | None) -> str:
     return seen
 
 
-def _runtime_row(env, tree: Path | None, hardware_tree: Path | None = None) -> Row:
+def _runtime_row(env, tree: Path | None, hardware_tree: Path | None = None, hardware_python=None) -> Row:
     """Can the pair's kernels be built by the tree the hardware phase runs on? The compiler emits the compute API of tt-metal v0.79, which v0.81
     removed, so a tree newer than `ttlang_pin.RUNTIME_TREE_LAST_MINOR` fails every kernel in tt-metal's JIT build (issue 95). The hardware phase
     runs on the tree the pair venv's exports name (`hardware_tree`), so that tree is judged when there is one, and `tree` (the one passed on the
     command line) is only inspected. Not a blocking row: the simulator phase needs no tree, and the hardware phase says so itself when it fails."""
+    if hardware_python is not None and hardware_tree is None:
+        # The hardware phase runs on an interpreter that has no recorded exports (a shared venv), so the tree it builds on cannot be read here, and the
+        # tree passed for inspection says nothing about it.
+        return Row("runtime tree", UNKNOWN, f"the hardware phase runs on {str(hardware_python)[:200]}, which has no recorded exports, so the tt-metal tree "
+                   f"it builds on cannot be read here; the pair's kernels build on a tree at v0.{ttlang_pin.RUNTIME_TREE_LAST_MINOR} or older")
     judged = hardware_tree if hardware_tree is not None else tree
     only = " The tree passed with --tt-metal-dir is only inspected: the hardware phase runs on the tree the pair's exports name." \
         if hardware_tree is not None and tree is not None and Path(hardware_tree) != Path(tree) else ""
@@ -210,13 +215,14 @@ def _tree_row(env, tree: Path | None, build_info: dict | None = None) -> Row:
 
 
 def check(env, skill_dir, *, tt_metal_dir=None, references: list[dict] | None = None,
-          reference_source: str = "checkout", build_info: dict | None = None, hardware_tree: Path | None = None) -> list[Row]:
+          reference_source: str = "checkout", build_info: dict | None = None, hardware_tree: Path | None = None,
+          hardware_python=None) -> list[Row]:
     """Every row. `references` are the files the probe already assembled (so the check judges what the coder gets);
     without them the check assembles them itself, in memory, from `reference_source`. `build_info` is the hardware venv's
     `ttl.build_info()`, taken by the caller under a lease; without it the hardware row is a todo."""
     return [_checkout_row(env), _simulator_row(env), _files_row(env), _skill_row(env, skill_dir),
             _references_row(env, skill_dir, references, reference_source), _tree_row(env, tt_metal_dir, build_info),
-            _runtime_row(env, tt_metal_dir, hardware_tree)]
+            _runtime_row(env, tt_metal_dir, hardware_tree, hardware_python)]
 
 
 def blocking(rows: list[Row]) -> list[Row]:
@@ -243,11 +249,10 @@ def pin_record(env) -> dict:
 EXPORTS_MAX_BYTES = 64 * 1024
 
 
-def _pair_tree(environ, home: Path | None) -> Path | None:
-    """The tt-metal tree the pair venv's recorded exports name (`TT_METAL_HOME` in orchard-pair-exports.sh), which is the tree its hardware
-    phase runs on. None when the pair venv has no readable, valid record or the record names no tree."""
+def _tree_of_exports(path: Path) -> Path | None:
+    """The tt-metal tree an exports file names (`TT_METAL_HOME` in orchard-pair-exports.sh). None when the file is missing, unreadable or invalid, or
+    names no absolute tree."""
     from orchard import ttlang_pair
-    path = ttlang_pair.default_venv(environ, home) / ttlang_pair.EXPORTS_FILE
     try:
         got = ttlang_pair.parse_exports(safeio.read_bytes(path, max_bytes=EXPORTS_MAX_BYTES).decode("utf-8", errors="replace"))
     except (safeio.SafeReadError, ValueError):
@@ -256,9 +261,19 @@ def _pair_tree(environ, home: Path | None) -> Path | None:
     return Path(value) if value and value.startswith("/") else None
 
 
-def hardware_tree_from(environ=None, home: Path | None = None) -> Path | None:
-    """The tt-metal tree the hardware phase runs on: the one the pair venv's exports name, or None when the pair venv has no readable record.
-    The command line and $ORCHARD_TT_METAL_DIR name a tree to inspect and do not change it."""
+def _pair_tree(environ, home: Path | None) -> Path | None:
+    """The tree the default pair venv's recorded exports name."""
+    from orchard import ttlang_pair
+    return _tree_of_exports(ttlang_pair.default_venv(environ, home) / ttlang_pair.EXPORTS_FILE)
+
+
+def hardware_tree_from(python=None, environ=None, home: Path | None = None) -> Path | None:
+    """The tt-metal tree the hardware phase runs on. With `python` (the interpreter the phase was told to use: the pair venv, a --shared-python
+    or a fallback) it is the tree that interpreter's own exports name, and None when it has none, as a shared venv has none. Without `python`
+    it is the tree the default pair venv's exports name. The command line and $ORCHARD_TT_METAL_DIR name a tree to inspect and do not change it."""
+    if python is not None:
+        from orchard import ttlang_pair
+        return _tree_of_exports(ttlang_pair.exports_path(python))
     return _pair_tree(os.environ if environ is None else environ, home)
 
 

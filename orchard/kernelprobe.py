@@ -2693,7 +2693,8 @@ def main(args, *, env=None, out=None, http=post_json, probe=probe_model, run_wat
     # check that blocks refuses the probe, unless overridden (orchard/ttlang_consistency.py).
     rows = ttlang_consistency.check(env, skill_dir, tt_metal_dir=ttlang_consistency.tt_metal_dir_from(args),
                                     references=references, reference_source=reference_source,
-                                    hardware_tree=ttlang_consistency.hardware_tree_from())
+                                    hardware_tree=ttlang_consistency.hardware_tree_from(python=choice.python),
+                                    hardware_python=choice.python)
     for line in ttlang_consistency.render(rows):
         say(line)
     blocked_rows = ttlang_consistency.blocking(rows)

@@ -1186,3 +1186,50 @@ def test_the_hardware_tree_comes_from_the_pair_venv_exports_and_is_none_without_
     assert tc.hardware_tree_from(environ={}, home=home) == Path("/trees/old")
     assert tc.hardware_tree_from(environ={}, home=tmp_path / "nohome") is None
     assert tc.hardware_tree_from(environ={"ORCHARD_TT_METAL_DIR": "/env"}, home=home) == Path("/trees/old"), "the variable names a tree to inspect, not the hardware's"
+
+
+# ---- the interpreter the hardware phase selects (review of PR 897, round 2) ----------------------------------------------------
+#
+# `--shared-python` (or a fallback) replaces the pair venv for the hardware phase. The tree to judge is then the one that interpreter's own exports name, if it
+# has any; a shared venv has none, so the tree it builds on cannot be read here and the row says so instead of judging another tree.
+
+def venv_with_exports(root, tree="/trees/chosen"):
+    venv = root / "venv-x"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").write_text("#!/bin/sh\n")
+    (venv / "orchard-pair-exports.sh").write_text(f"export TT_METAL_HOME={tree}\n")
+    return venv / "bin" / "python"
+
+
+def test_the_hardware_tree_is_read_from_the_selected_interpreters_own_exports(tmp_path):
+    home = pair_home(tmp_path, "/trees/default-pair")
+    py = venv_with_exports(tmp_path, "/trees/chosen")
+    assert tc.hardware_tree_from(python=py, environ={}, home=home) == Path("/trees/chosen")
+    assert tc.hardware_tree_from(environ={}, home=home) == Path("/trees/default-pair"), "no interpreter selected: the default pair venv"
+
+
+def test_an_interpreter_without_exports_has_no_readable_tree_even_when_a_default_pair_venv_has_some(tmp_path):
+    home = pair_home(tmp_path, "/trees/default-pair")
+    shared = tmp_path / "shared" / "bin" / "python"
+    shared.parent.mkdir(parents=True)
+    shared.write_text("#!/bin/sh\n")
+    assert tc.hardware_tree_from(python=shared, environ={}, home=home) is None
+
+
+@pytest.mark.parametrize("flag_tag", ["v0.78.0", "v0.82.0", "v0.66.0"])
+def test_a_shared_interpreter_makes_the_runtime_row_unknown_whatever_tree_is_inspected(tmp_path, flag_tag):
+    f = Fake(tmp_path)
+    inspected = metal_tree(tmp_path, flag_tag, "inspected")
+    f.tree_refs = {str(inspected): flag_tag}
+    r = rows_by_name(tc.check(f.env, make_skill(tmp_path, "0.20"), tt_metal_dir=inspected, hardware_tree=None,
+                              hardware_python="/shared/venv/bin/python"))["runtime tree"]
+    assert r.status == tc.UNKNOWN and not r.blocks
+    assert "/shared/venv/bin/python" in r.detail and "no recorded exports" in r.detail and "cannot be read" in r.detail
+
+
+def test_a_pair_interpreter_with_a_tree_is_judged_on_that_tree(tmp_path):
+    f = Fake(tmp_path)
+    hw, inspected = metal_tree(tmp_path, "v0.82.0", "hardware"), metal_tree(tmp_path, "v0.78.0", "inspected")
+    f.tree_refs = {str(hw): "v0.82.0", str(inspected): "v0.78.0"}
+    r = rows_by_name(tc.check(f.env, make_skill(tmp_path, "0.20"), tt_metal_dir=inspected, hardware_tree=hw, hardware_python="/pair/venv/bin/python"))["runtime tree"]
+    assert r.status == tc.MISMATCH
