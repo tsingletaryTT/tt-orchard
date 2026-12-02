@@ -278,3 +278,76 @@ def test_a_server_this_process_started_is_still_checked_when_its_start_time_coul
     ctl.start_time = ctl.boot_id = None              # the fresh child's /proc/<pid>/stat was unreadable at start
     ctl.wait_ready(60)
     assert ctl.chip_check["checked"] is True
+
+
+# ---- review of PR 894, round 3: a server that uses fewer chips than its lease holds --------------------------------------
+
+ONE_CHIP = ServerSpec("org/qwen-bundle", "bundle", 20000, "qwen", chips=1)       # --coder-chips 1: a board lease holds two chips, the server uses one
+
+
+def test_a_server_that_uses_one_chip_of_a_two_chip_lease_gets_one_device_number(tmp_path):
+    ctl, spawned = control(ONE_CHIP, tmp_path)
+    ctl.start(LEASE_23)
+    assert spawned[0][1]["TT_LAB_DEVICES"] == "2"
+
+
+def test_a_healthy_one_chip_server_on_a_two_chip_lease_passes_the_check(tmp_path):
+    ctl, _ = control(ONE_CHIP, tmp_path, holders={2: [4321], 3: []})
+    ctl.start(LEASE_23)
+    ctl.wait_ready(60)
+    assert ctl.chip_check["ok"] is True and ctl.chip_check["held"] == [2] and ctl.chip_check["expected"] == [2]
+    assert ctl.chip_check["lease"] == [2, 3]
+
+
+def test_a_one_chip_server_on_the_wrong_chip_of_its_lease_fails(tmp_path):
+    # TT_LAB_DEVICES says chip 2, so a server that opened chip 3 instead did not follow it.
+    ctl, _ = control(ONE_CHIP, tmp_path, holders={2: [], 3: [4321]})
+    ctl.start(LEASE_23)
+    with pytest.raises(ServerWrongChips, match=r"does not hold.*\b2\b"):
+        ctl.wait_ready(60)
+
+
+def test_a_one_chip_server_that_also_holds_a_chip_outside_the_lease_fails(tmp_path):
+    ctl, _ = control(ONE_CHIP, tmp_path, holders={0: [4321], 2: [4321], 3: []})
+    ctl.start(LEASE_23)
+    with pytest.raises(ServerWrongChips, match=r"outside the lease"):
+        ctl.wait_ready(60)
+
+
+def test_a_server_that_names_more_chips_than_the_lease_holds_uses_the_whole_lease(tmp_path):
+    ctl, spawned = control(ServerSpec("org/qwen-bundle", "bundle", 20000, "qwen", chips=4), tmp_path)
+    ctl.start(LEASE_23)
+    assert spawned[0][1]["TT_LAB_DEVICES"] == "2,3"
+
+
+def test_a_spec_that_names_no_chip_count_uses_the_whole_lease(tmp_path):
+    ctl, spawned = control(BUNDLE, tmp_path)
+    ctl.start(LEASE_23)
+    assert spawned[0][1]["TT_LAB_DEVICES"] == "2,3" and BUNDLE.chips is None
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 2.5, "1"])
+def test_a_chip_count_that_is_not_a_positive_whole_number_is_refused(bad):
+    with pytest.raises(ValueError, match="chips"):
+        ServerSpec("org/qwen-bundle", "bundle", 20000, "qwen", chips=bad)
+
+
+def test_an_adopted_one_chip_server_is_checked_against_its_own_chip(tmp_path):
+    ctl = adopted(tmp_path, spec=ONE_CHIP, holders={2: [4321], 3: []})
+    ctl.wait_ready(60)
+    assert ctl.chip_check["ok"] is True and ctl.chip_check["expected"] == [2]
+
+
+def test_the_coder_spec_the_supervisor_builds_carries_the_coder_chip_count():
+    import argparse
+    from orchard.supervisor import coder_spec
+    args = argparse.Namespace(coder_target="org/qwen-bundle", coder_kind="bundle", coder_port=20000, coder_profile="default",
+                              coder_image_id=None, coder_chips=1)
+    assert coder_spec(args, "qwen").chips == 1
+
+
+def test_a_one_chip_server_that_also_holds_the_other_chip_of_its_lease_is_inside_the_lease(tmp_path):
+    ctl, _ = control(ONE_CHIP, tmp_path, holders={2: [4321], 3: [4321]})
+    ctl.start(LEASE_23)
+    ctl.wait_ready(60)
+    assert ctl.chip_check["ok"] is True and ctl.chip_check["held"] == [2, 3] and ctl.chip_check["outside"] == []

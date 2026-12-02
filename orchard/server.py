@@ -133,6 +133,10 @@ class ServerSpec:
     profile: str = "default"
     image_id: str | None = None    # what `tt-model list` prints as `image <id>`
     argv: tuple[str, ...] = ()     # "process" only
+    # How many of the leased chips the server uses (the first ones of the lease), or None for all of them. A board lease can hold more chips
+    # than the server uses: `acquire(1)` grants the whole board. A bare-metal server gets this many device numbers in TT_LAB_DEVICES and the
+    # chip check expects it to hold exactly these (issue 887, review of PR 894).
+    chips: int | None = None
 
     def __post_init__(self):
         if self.kind not in KINDS:
@@ -141,6 +145,8 @@ class ServerSpec:
             raise ValueError(f"bad port {self.port}")
         if self.kind == "process" and not self.argv:
             raise ValueError("a process server needs argv")
+        if self.chips is not None and (not isinstance(self.chips, int) or isinstance(self.chips, bool) or self.chips < 1):
+            raise ValueError(f"chips must be a positive whole number or None, got {self.chips!r}")
 
     @property
     def endpoint(self) -> str:
@@ -294,8 +300,14 @@ class ServerControl:
             elif lease.dev_indices:
                 # A bare-metal engine reads TT_LAB_DEVICES and ignores TT_VISIBLE_DEVICES (issue 887), so the lease decides here whatever
                 # the adapter put in env. A container is pinned by `--device-id` instead.
-                env["TT_LAB_DEVICES"] = ",".join(str(i) for i in lease.dev_indices)
+                env["TT_LAB_DEVICES"] = ",".join(str(i) for i in self._execution_set(lease.dev_indices))
         return env
+
+    def _execution_set(self, devices) -> tuple[int, ...]:
+        """The chips the server uses: the first `spec.chips` of the lease's chips, or all of them."""
+        devices = tuple(int(i) for i in devices)
+        n = self.spec.chips
+        return devices[:n] if n else devices
 
     def start(self, lease: Lease | None) -> None:
         s = self.spec
@@ -642,19 +654,20 @@ class ServerControl:
                 continue
             if any(self._is_this_server(p) for p in pids):
                 held.append(chip)
-        want = sorted(int(i) for i in self.dev_indices)
-        outside = [c for c in held if c not in want]
+        leased = sorted(int(i) for i in self.dev_indices)
+        want = sorted(self._execution_set(sorted(leased)))          # the chips the server was told to open; a hold anywhere outside the lease fails
+        outside = [c for c in held if c not in leased]
         if not outside and all(c in unreadable for c in want):
             # No list of a leased chip could be read, so nothing says which chips the server holds: not a verdict either way.
-            self.chip_check = {"checked": False, "why": "no list of a leased chip could be read", "lease": want, "held": held,
-                               "unreadable": unreadable, "outside": [], "absent": [], "holds_no_chip": not held, "ok": None}
+            self.chip_check = {"checked": False, "why": "no list of an expected chip could be read", "lease": leased, "expected": want,
+                               "held": held, "unreadable": unreadable, "outside": [], "absent": [], "holds_no_chip": not held, "ok": None}
             return
         absent = [c for c in want if c not in held and c not in unreadable]
         # A bundle is a chip server, so holding no chip is a failure. A generic process server (a stand-in, a CPU server) may use no chip at all;
         # for it only a chip outside the lease, or fewer chips than the lease while it holds some, fails the start.
         if not held and self.spec.kind != "bundle":
             absent = []
-        self.chip_check = {"checked": True, "lease": want, "held": held, "unreadable": unreadable,
+        self.chip_check = {"checked": True, "lease": leased, "expected": want, "held": held, "unreadable": unreadable,
                            "outside": outside, "absent": absent, "holds_no_chip": not held, "ok": not outside and not absent}
         if self.chip_check["ok"]:
             return
