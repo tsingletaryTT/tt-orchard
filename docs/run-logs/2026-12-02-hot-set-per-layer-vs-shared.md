@@ -32,7 +32,7 @@ on the counts summed over the layers. Each row says which text the set was chose
 
 - A per-layer set reproduces the shares the issue comments quote (81 percent at a quarter of the experts on the text it was chosen on; 64 percent on the other text for a set chosen on the docs; 75 percent for a set chosen on the code).
 - One set shared by all layers keeps about half as many picks at a quarter of the experts (40 percent against 81 percent). At a tenth of the experts it keeps 19 percent, close to the 10 percent a random choice would give: the experts that are busy in one layer are not the busy ones in another.
-- Carrying a set to the other text costs 10 to 17 points at a quarter of the experts with a per-layer set, and 2 to 4 points with a shared one.
+- Carrying a set to the other text costs 3 to 17 points at a quarter of the experts with a per-layer set (3.2 for the set chosen on the code, 16.9 for the set chosen on the docs), and 2 to 4 points with a shared one.
 
 ## What follows for the plan
 
