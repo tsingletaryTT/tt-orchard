@@ -395,6 +395,24 @@ def _tool_use_count(base: Path):
     return tool_use.count(base)
 
 
+def _systemone_load_cases(base: Path):
+    """The `--cases` file of `systemone-check` (issue 878): a bad or hostile file is one SpeechCheckError line."""
+    from orchard import systemone_check
+    return systemone_check.load_cases(str(base / "input.json"))
+
+
+def _systemone_load_reference(base: Path):
+    """The `--reference` file of `systemone-check`: a bad or hostile file is one SpeechCheckError line."""
+    from orchard import systemone_check
+    return systemone_check.load_reference(str(base / "input.json"))
+
+
+def _plan_systemone_support(base: Path):
+    """`plan.systemone_support` reads `config.json` of a checkpoint directory and never raises: a hostile file gives the verdict `unknown`."""
+    from orchard import plan
+    return plan.systemone_support(base)
+
+
 def _thin_repair_load_history(base: Path):
     """The history file of the thin repair rounds (`stages/2/thin_repair_history.json`, issue 783): the stage directory is the argument."""
     from orchard import thin_repair
@@ -986,6 +1004,7 @@ from orchard.drop_watch import StateCorrupt as _DropStateCorrupt  # noqa: E402
 from orchard.model_config import ModelConfigError as _ModelConfigError  # noqa: E402
 from orchard.stack_pins import StackPinsError as _StackPinsError  # noqa: E402
 from orchard.tier_plan import TierPlanError as _TierPlanError  # noqa: E402
+from orchard.speech_check import SpeechCheckError as _SpeechCheckError  # noqa: E402
 from orchard.port_facts import PortFactsError as _PortFactsError  # noqa: E402
 from orchard.profile_summary import ProfileError as _ProfileError  # noqa: E402
 ALL_ITEMS = frozenset(i.name for i in ITEMS)         # a loader that lets every OSError propagate by design
@@ -1344,6 +1363,9 @@ READERS: list[Reader] = [
     Reader("updates_host.read_sysfs", _updates_host_read_sysfs),
     Reader("preflight._index_problem", _preflight_index_problem),
     Reader("audio_decision.load_category_rules", _audio_decision_load_category_rules, documented=(_SafeReadError,)),
+    Reader("systemone_check.load_cases", _systemone_load_cases, documented=(_SpeechCheckError,)),
+    Reader("systemone_check.load_reference", _systemone_load_reference, documented=(_SpeechCheckError,)),
+    Reader("plan.systemone_support", _plan_systemone_support, rel="config.json"),
     Reader("tier_plan.load_skew_file", _tier_plan_load_skew_file, documented=(_TierPlanError,)),
     Reader("ledger.read_entries",_ledger_read_entries, suffix=b"\n", documented=(_LedgerCorrupt,)),
     Reader("telegraph_store.read_snapshot", _telegraph_store_read_snapshot, rel="project.db",
