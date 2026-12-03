@@ -105,7 +105,7 @@ details and numbers). Each item names the record that backs it.
   parameters). Section 4.0 describes the command. Not built: the host expert path inside a port, and any speed measurement of it.
 - **Host memory in the estimate and a first-start check (issues 844 and 843, PRs 869 and 870).** The residency estimate counts the Engram tables of Hy4-flash as host memory, as the published bundle does.
   `tt-orchard first-start PACKAGE_DIR` reads a package's card and manifest and prints disk (download, caches, margin), host RAM, pinned memory, download time and ready timeout before a download
-  begins. The first start of Hy4-flash took a 107 min 43 s download (440 GB) and 24 min 41 s to ready, which the card and manifest had stated.
+  begins. Observed on the first start of Hy4-flash: a 107 min 43 s download (440 GB) and 24 min 41 s to ready. Its card states no first-start time and its manifest sets a ready timeout of 21,600 s, so `first-start` reports the declared timeout and the figures the card gives (it checks the declared requirements, not the observed durations).
 - **Speech models (PRs 818, 827, 834, 835, 842).** The preflight knows Voxtral Mini 3B and Voxtral 4B TTS as speech models, `tt-orchard speech-check` checks a running speech server (it ran against both
   bundles on chips), and `bringup --speech-clips DIR` is a speech route that serves the published bundle and never packages or uploads weights. Sections 4.0 and 4.2 describe them; the route itself
   has not run on a chip.
@@ -118,7 +118,7 @@ details and numbers). Each item names the record that backs it.
 - **A bare-metal coder is placed on its leased chips, and its prompt is laid out for the cache (issues 887 and 888, PRs 894 and 895).** The server gets `TT_LAB_DEVICES` from the lease and is checked after the start
   against the kernel's record of which chips it holds. Step prompts put what changes last, so a prefix cache can reuse the rest: on a recorded stage 2, 95.2 percent of prompt tokens were cached inside a prepare step.
   `orchard.rolefit` rebuilds whole prompts from the rows of a log and leaves out turns whose prompt is incomplete (`docs/run-logs/2026-12-01-prompt-prefix.md`).
-- **Hardening.** The command runner refuses a recursive search of a tree outside the run directory (issue 864, PR 866); a shell command that changes a port file counts as a write for the watchdog (issue 867, PR 868);
+- **Hardening.** The command runner refuses a recursive search of a tree that starts outside the run directory and the read-only places the run names: the checkout, the model caches, the tt-model install and tensor-cache roots, each input directory, and any directory in `ORCHARD_AGENT_READ_ROOTS` (section 5.7) (issue 864, PR 866); a shell command that changes a port file counts as a write for the watchdog (issue 867, PR 868);
   `rolefit` reads only regular log files and says what it did not check, for example that no failure turn was replayed (issues 855 to 859, PR 881); the tt-lang consistency check has a runtime-tree row (issue 95,
   PR 897). The hardening ratchet and the twelve-item checklist (`docs/pr-hardening-checklist.md`) apply to every pull request.
 - **Test tiers and a diff selector (PR 872).** `python3 -m pytest $(python3 scripts/tests_for_diff.py)` runs the tests a change can reach plus the repository-wide guards; the full suite still runs once on
@@ -133,7 +133,7 @@ details and numbers). Each item names the record that backs it.
 - **The community coder bundle and the printed tool calls (issues 889 to 891 and 901 to 903).** Printed tool calls from that bundle were first blamed on the model. The cause was in the engine: prefill wrote the key-value cache
   with a rounding fault (a truncating pack to bfp4) and the tokenizer path split a history into spans that broke byte-pair merges. Both were fixed upstream in the bundle, per the issues. Four checks that would have
   caught this are open issues and have no code yet: format-token probability (901), token boundaries of a served chat rendering (902), prefill against decode consistency at long context (903), and what a third-party bundle's
-  prebuilt binary can show (891). The bundle changes upstream, so run `tt-model pull <package>` to update an installed bundle and `tt-orchard updates` to see whether one is behind.
+  prebuilt binary can show (891). The bundle changes upstream, so run `tt-model pull <package>` to update an installed bundle. `tt-orchard updates` tracks only the packages in `coder_packages` of `config/updates.toml`, or Coder-Next and its fallback when none is set, so the regen bundle (`moconnor/qwen3.8-27b-qb2-regen`) is not tracked by default: add it there and run `tt-orchard updates --refresh` before relying on the report.
 - **Open and not built.** `vllm-tt-plugin` PR 360 (merged 2026-11-26, per issue 878) added a structured decisions API, `POST /v1/systemone`; supporting it for the models orchard has brought up is issue 878 and has not started. Hot experts on the chips (issue 739,
   PR 898) and measured-miss repair rounds (issue 865, PR 871) were open pull requests.
 
