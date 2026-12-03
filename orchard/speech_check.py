@@ -325,16 +325,19 @@ def _series(name: str, one, n: int, max_seconds) -> Result:
     wrong or a request took over `max_seconds`; stalls are recorded and do not fail it."""
     start = time.monotonic()
     seconds, offsets, problems = [], [], []
+    correct = 0                      # counted from each answer's own verdict, never from the text of a problem
     for i in range(1, n + 1):
         offsets.append(round(time.monotonic() - start, 3))
         good, why, took = one()
         seconds.append(round(took, 3))
+        if good:
+            correct += 1
         if not good:
             problems.append(f"request {i}: {why}")
         elif max_seconds is not None and took > max_seconds:
             problems.append(f"request {i} took {took:.2f} s, over --max-seconds {max_seconds:g}")
     stalled = _stalls(seconds)
-    ok_count = n - sum(1 for p in problems if "over --max-seconds" not in p)
+    ok_count = correct
     data = {"requests": n, "ok": ok_count, "seconds": seconds, "offsets": offsets, "median_seconds": round(_median(seconds), 3),
             "max_seconds_seen": max(seconds), "max_seconds": max_seconds,
             "stalls": [{"request": i, "seconds": seconds[i - 1], "offset": offsets[i - 1]} for i in stalled]}

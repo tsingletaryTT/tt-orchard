@@ -268,3 +268,19 @@ def test_a_repeated_wav_that_breaks_a_wav_rule_still_fails_when_the_asr_server_h
     with Fake(wav=b"not a wav") as tts_server, Fake(text=TEXT) as asr:
         r = series(sc.check_text_to_speech(tts_server.url, TEXT, asr_url=asr.url, repeat=2), "repeat speech")
     assert r.status == "fail" and r.data["ok"] == 0 and "WAV" in r.detail
+
+
+# ---- the count of correct answers comes from the answers, not from the diagnostic text (Copilot review of PR 907, second round) ----
+
+
+def test_wrong_answers_whose_text_holds_the_max_seconds_phrase_are_still_counted_as_wrong():
+    # The heard words end up inside the failure sentence, so they can hold any phrase a text search looks for.
+    with Fake() as tts_server, Fake(text="over --max-seconds") as asr:
+        r = series(sc.check_text_to_speech(tts_server.url, TEXT, asr_url=asr.url, repeat=2, max_wer=0.15), "repeat speech")
+    assert r.status == "fail" and r.data["ok"] == 0 and "0 answered correctly" in r.detail
+
+
+def test_a_slow_but_correct_answer_counts_as_correct_and_a_wrong_one_does_not():
+    with Fake(delays=[0.0, 0.3, 0.0]) as f:
+        r = series(sc.check_text_to_speech(f.url, TEXT, repeat=2, max_seconds=0.1), "repeat speech")
+    assert r.status == "fail" and r.data["ok"] == 2 and "2 answered correctly" in r.detail
