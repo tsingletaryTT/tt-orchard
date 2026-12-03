@@ -24,7 +24,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from orchard import defaults, safeio
+from orchard import defaults, safeio, systemone_contract
 
 BYTES_PER_ELEMENT = {"bf16": 2.0, "bfp8": 1.0625, "bfp4": 0.5625}
 USABLE_FRACTION = 0.934            # probe 14: 29.9 GB usable of a 32 GB chip
@@ -255,6 +255,18 @@ def recommend(table: list[dict]) -> dict | None:
     return None
 
 
+def systemone_support(snapshot: Path) -> dict:
+    """Whether vLLM's /v1/systemone can serve the checkpoint, from the `architectures` of its config.json (at most 1 MiB). The verdict is `served`,
+    `http-501` or `unknown` (no readable config or no architecture). The table is orchard/systemone_contract.SUPPORTED_ARCHITECTURES."""
+    try:
+        cfg = safeio.read_json(Path(snapshot) / "config.json", max_bytes=1 << 20, expect=dict)
+    except (safeio.SafeReadError, OSError):
+        cfg = {}
+    archs = cfg.get("architectures")
+    verdict, arch = systemone_contract.architectures_support(archs)
+    return {"verdict": verdict, "architecture": arch, "note": systemone_contract.support_note(archs)}
+
+
 def plan(snapshot: Path, chips: int, chip_gib: float = defaults.CHIP_DRAM_GIB, share: float = WEIGHT_SHARE, scores: dict | None = None,
          rule: FidelityRule | None = None) -> dict:
     rule = rule or DEFAULT_RULE
@@ -273,7 +285,8 @@ def plan(snapshot: Path, chips: int, chip_gib: float = defaults.CHIP_DRAM_GIB, s
         notes.append(f"this row uses bfp4 with no usable score ({rec['gate']}): score the port with scripts/fidelity_score.py on at least {MIN_SCORED_TOKENS} tokens "
                      f"and pass the result with --fidelity-bfp4 SCORE --fidelity-tokens N; the bar is {FIDELITY_BAR}")
     return {"snapshot": snapshot.name, **inv, "chips": chips, "chip_gib": chip_gib, "weight_budget_gib_per_chip": round(budget_gib(chip_gib, share), 2),
-            "weight_share": share, "fidelity_rule": rule.as_dict(), "rows": table, "recommendation": rec, "notes": notes}
+            "weight_share": share, "fidelity_rule": rule.as_dict(), "rows": table, "recommendation": rec, "notes": notes,
+            "systemone": systemone_support(snapshot)}
 
 
 def render(res: dict) -> str:
@@ -294,6 +307,8 @@ def render(res: dict) -> str:
     lines.append("")
     lines.append(f"best fit: {rec['row']}, {rec['placement']}" + (f"; needs {rec['needs']}" if rec["needs"] else "") if rec else "best fit: none at this chip count")
     lines += [f"note: {n}" for n in res["notes"]] + [f"unreadable: {u}" for u in res["unreadable"]]
+    if res.get("systemone"):
+        lines.append(res["systemone"]["note"])
     return "\n".join(lines)
 
 

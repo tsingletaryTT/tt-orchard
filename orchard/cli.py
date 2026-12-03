@@ -17,6 +17,7 @@
     tt-orchard ttlang-consistency [--src-dir DIR] [--venv-dir DIR] [--tt-lang-skill-dir DIR] [--tt-metal-dir DIR] [--build-info-file FILE]
     tt-orchard kernel-env --pair [--check] [--apply] [--pair-venv-dir DIR] [--tt-metal-dir DIR]
     tt-orchard tier-plan SOURCE [--chips 1,2,4] [--chip-gib GIB] [--reserve-gib GIB] [--kv-gib GIB] [--host-margin-gib GIB] [--host-free-gib GIB] [--context TOKENS] [--users N] [--skew FRACTION:SHARE,...] [--revision REV] [--json]
+    tt-orchard systemone-check URL [--model NAME] [--cases FILE] [--reference FILE] [--repeats N] [--expect-501] [--tokenizer DIR] [--json]
     tt-orchard speech-check URL --task speech-to-text|text-to-speech [--clip FILE --expect TEXT ...] [--text TEXT] [--voice NAME] [--stream] [--asr-url URL] [--max-wer F] [--json]
     tt-orchard updates [--json] [--offline] [--refresh] [--print-timer] [--fail-when-unknown] [--tt-metal-dir DIR] [--reference-python PYTHON] [--updates-config FILE]
     tt-orchard kernel-env [--check] [--src-dir DIR] [--venv-dir DIR] [--tt-lang-skill-dir DIR] [--allow-stale-skills]
@@ -328,6 +329,9 @@ def _parser() -> argparse.ArgumentParser:
     from orchard import speech_check as _speech_check
     sub.add_parser("speech-check", parents=[common, _speech_check.parser(add_help=False)],
                    help="check a running speech server on this machine: transcribe known clips, or request speech and check the audio (no device, no lease)")
+    from orchard import systemone_check as _systemone_check
+    sub.add_parser("systemone-check", parents=[common, _systemone_check.parser(add_help=False)],
+                   help="check a running server's /v1/systemone (structured decisions): contract, label mass, repeatability, reference agreement (no device, no lease)")
     sub.add_parser("drop-check", parents=[common, _drop_check.parser(add_help=False)],
                    help="say which bring-up route a new Qwen release takes, from its config alone (read-only)")
     dwp = sub.add_parser("drop-watch", parents=[common],
@@ -1358,6 +1362,9 @@ def main(argv=None, *, env=None, stdout=None, signals=None, supervisor_main=None
     if args.cmd == "speech-check":
         from orchard import speech_check as _speech_check_mod
         return _speech_check_mod.run(args, out)
+    if args.cmd == "systemone-check":
+        from orchard import systemone_check as _systemone_check_mod
+        return _systemone_check_mod.run(args, out)
     if args.cmd == "drop-check":
         from orchard import drop_check
         try:

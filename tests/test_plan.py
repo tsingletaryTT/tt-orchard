@@ -198,3 +198,21 @@ def test_the_cli_takes_the_score_and_refuses_a_bad_one(tmp_path, capsys):
     assert json.loads(out.getvalue())["recommendation"]["gate"] == "ok"
     assert plan.main(args + ["--fidelity-bfp4", "11"], out=io.StringIO()) == 2
     assert plan.main(args + ["--fidelity-bfp4", "nan"], out=io.StringIO()) == 2
+
+
+def test_plan_says_whether_systemone_is_served_for_the_architecture(tmp_path):
+    for arch, verdict in (("Qwen3_5ForCausalLM", "served"), ("OlmoHybridForCausalLM", "http-501")):
+        d = tmp_path / arch
+        d.mkdir()
+        write_st(d / "model-00001.safetensors", MOE)
+        (d / "config.json").write_text(json.dumps({"architectures": [arch]}))
+        res = plan.plan(d, 2)
+        assert res["systemone"]["verdict"] == verdict and res["systemone"]["architecture"] == arch
+        assert res["systemone"]["note"] in plan.render(res)
+
+
+def test_plan_systemone_is_unknown_without_a_readable_config(tmp_path):
+    d = snap(tmp_path)
+    assert plan.plan(d, 2)["systemone"]["verdict"] == "unknown"
+    (d / "config.json").write_text("{not json")
+    assert plan.plan(d, 2)["systemone"]["verdict"] == "unknown"

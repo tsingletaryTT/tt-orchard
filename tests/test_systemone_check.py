@@ -1,0 +1,367 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+"""`tt-orchard systemone-check` (orchard/systemone_check.py) against fake servers on localhost.
+
+Each fake binds port 0 (far from 8000 and 8100 to 8103). The answer shape follows the plugin's own device test (vllm-tt-plugin
+tests/tt/test_systemone.py): `answers[NAME]["probabilities"]`, `answers[NAME]["choice"]`, `diagnostics[NAME]["label_mass"]`. The fakes stand for the
+servers the check must tell apart: a good one, one that answers 501, one that ignores logprob_token_ids, one whose probabilities drift, and others.
+No test needs a chip.
+"""
+from __future__ import annotations
+
+import io
+import json
+import math
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from orchard import cli, systemone_check as sc, systemone_contract as contract
+
+LOGITS = {   # case state keyword -> logits over the choice labels (billing, shipping, security)
+    "charged": [3.0, 0.0, 0.5], "parcel": [0.0, 3.0, 0.5]}
+
+
+def softmax(xs):
+    m = max(xs)
+    e = [math.exp(x - m) for x in xs]
+    return [v / sum(e) for v in e]
+
+
+class Fake:
+    """`cfg` picks the behaviour; `seen` records every POST body that arrived."""
+
+    def __init__(self, **cfg):
+        self.cfg = cfg
+        self.seen = []
+        self.calls = 0
+        fake = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def send(self, code, body=b"", extra=()):
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                for k, v in extra:
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/health":
+                    return self.send(200, b"{}")
+                if self.path == "/v1/models":
+                    return self.send(200, json.dumps({"data": [{"id": "fake/model"}]}).encode())
+                self.send(404, b"{}")
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                fake.seen.append(json.loads(body))
+                fake.calls += 1
+                if self.path != "/v1/systemone":
+                    return self.send(404, b"{}")
+                if fake.cfg.get("redirect"):
+                    return self.send(302, b"", extra=[("Location", "http://127.0.0.1:8000/")])
+                if (st := fake.cfg.get("status")):
+                    return self.send(st, fake.cfg.get("body", b'{"detail": "x"}'))
+                raw = fake.cfg.get("raw")
+                if raw is not None:
+                    return self.send(200, raw)
+                self.send(200, json.dumps(fake.answer(fake.seen[-1])).encode())
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def answer(self, req):
+        cfg = self.cfg
+        state = json.dumps(req["state"])
+        key = "charged" if "charged" in state else "parcel" if "parcel" in state else None
+        out, diags = {}, {}
+        for name, q in req["questions"].items():
+            n = contract.expected_label_count(q)
+            labels = list(q["criteria"]) if q["type"] == "choice" else (["true", "false"] if q["type"] == "noul" else [str(i) for i in range(n)])
+            if cfg.get("ignore") or key is None:
+                p = [1.0 / n] * n                                  # one fixed answer whatever the state is
+            elif q["type"] == "choice":
+                p = softmax((LOGITS[key] + [0.0] * n)[:n])
+            else:
+                p = softmax([1.0] + [0.0] * (n - 1))
+            if cfg.get("jitter"):                                  # a different answer on every call
+                p = softmax([math.log(v) + 0.01 * self.calls * (i + 1) for i, v in enumerate(p)])
+            if cfg.get("drift"):                                   # probabilities that no longer sum to 1
+                p = [v * 0.9 for v in p]
+            out[name] = {"probabilities": dict(zip(labels, p))}
+            if q["type"] == "choice":
+                out[name]["choice"] = labels[max(range(n), key=p.__getitem__)] if not cfg.get("bad_choice") else labels[-1]
+            mass = cfg.get("mass", 0.9)
+            diags[name] = {"label_mass": mass, "confidence": 0.8, "argmax_is_label": True}
+            if cfg.get("logprobs") is not None:
+                diags[name]["logprobs"] = {k: math.log(v) + math.log(mass) + cfg["logprobs"] for k, v in zip(labels, p)}
+        return {"model": req["model"], "answers": out, "diagnostics": diags}
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.fixture
+def fake():
+    made = []
+
+    def make(**cfg):
+        made.append(Fake(**cfg))
+        return made[-1]
+    yield make
+    for f in made:
+        f.close()
+
+
+def by_name(results):
+    return {r.name: r for r in results}
+
+
+def failed(results):
+    return sorted(r.name for r in results if r.status == "fail")
+
+
+# ---- a good server ------------------------------------------------------------------------------------------------------
+
+def test_a_good_server_passes_every_check(fake):
+    f = fake()
+    res = sc.check(f.url)
+    assert failed(res) == [], [(r.name, r.detail) for r in res if r.status == "fail"]
+    names = {r.name for r in res}
+    assert {"health", "models", "contract ticket-billing", "contract gate", "repeat", "state matters", "label mass ticket-shipping"} <= names
+    assert all(req["model"] == "fake/model" and req["chat_template_kwargs"] == {"enable_thinking": False} for req in f.seen)
+    assert f.calls == 3 + sc.DEFAULT_REPEATS
+
+
+# ---- HTTP 501 -----------------------------------------------------------------------------------------------------------
+
+def test_http_501_fails_as_architecture_and_stops_the_run(fake):
+    f = fake(status=501, body=b'{"detail": "not supported"}')
+    res = sc.check(f.url)
+    assert failed(res) == ["architecture"] and "Qwen3_5*" in by_name(res)["architecture"].detail
+    assert f.calls == 1
+
+
+def test_expect_501_records_an_unsupported_model_as_a_pass(fake):
+    f = fake(status=501)
+    res = sc.check(f.url, expect_501=True)
+    assert failed(res) == [] and by_name(res)["architecture"].status == "pass"
+
+
+def test_expect_501_does_not_hide_a_server_that_answers(fake):
+    f = fake()
+    res = sc.check(f.url, expect_501=True)
+    assert not any(r.name == "architecture" for r in res) and failed(res) == []
+
+
+def test_speculative_decoding_refusal_is_named(fake):
+    f = fake(status=400, body=b'{"detail": "Speculative decoding does not support logprob_token_ids"}')
+    assert failed(sc.check(f.url)) == ["speculative decoding"]
+
+
+def test_an_error_about_missing_logprobs_is_named(fake):
+    f = fake(status=400, body=b'{"detail": "No logprobs available"}')
+    assert failed(sc.check(f.url)) == ["label logprobs"]
+
+
+def test_another_error_status_is_a_failed_request(fake):
+    assert failed(sc.check(fake(status=500).url)) == ["request"]
+
+
+def test_a_redirect_is_a_failure_and_is_not_followed(fake):
+    res = sc.check(fake(redirect=True).url)
+    assert failed(res) == ["request"] and "redirect" in by_name(res)["request"].detail
+
+
+# ---- a server that ignores logprob_token_ids ----------------------------------------------------------------------------
+
+def test_a_server_that_gives_one_fixed_answer_fails_state_matters(fake):
+    res = sc.check(fake(ignore=True).url)
+    assert failed(res) == ["state matters"], [(r.name, r.detail) for r in res if r.status == "fail"]
+
+
+def test_a_server_with_no_label_mass_fails(fake):
+    res = sc.check(fake(mass=0.0).url)
+    assert "contract ticket-billing" in failed(res)
+
+
+def test_a_low_label_mass_fails_its_own_check(fake):
+    res = sc.check(fake(mass=0.2).url)
+    assert failed(res) == ["label mass gate", "label mass ticket-billing", "label mass ticket-shipping"]
+    assert failed(sc.check(fake(mass=0.2).url, min_mass=0.1)) == []
+
+
+# ---- drifted probabilities ----------------------------------------------------------------------------------------------
+
+def test_probabilities_that_do_not_sum_to_one_fail_the_contract_and_stop(fake):
+    f = fake(drift=True)
+    res = sc.check(f.url)
+    assert failed(res)[0].startswith("contract") and "sum to" in by_name(res)["contract ticket-billing"].detail
+    assert f.calls == 1 and not any(r.name == "repeat" for r in res)
+
+
+def test_probabilities_that_change_between_calls_fail_repeat(fake):
+    res = sc.check(fake(jitter=True).url)
+    assert failed(res) == ["repeat"] and "limit" in by_name(res)["repeat"].detail
+    assert failed(sc.check(fake(jitter=True).url, repeat_tol=1.0)) == []
+
+
+def test_repeats_zero_skips_the_repeat_check(fake):
+    assert not any(r.name == "repeat" for r in sc.check(fake(jitter=True).url, repeats=0))
+
+
+def test_a_choice_that_is_not_the_top_label_fails(fake):
+    assert "contract ticket-billing" in failed(sc.check(fake(bad_choice=True).url))
+
+
+def test_logprobs_when_reported_must_match_the_probabilities(fake):
+    assert failed(sc.check(fake(logprobs=0.0).url)) == []
+    res = sc.check(fake(logprobs=0.5).url)
+    assert "contract ticket-billing" in failed(res)
+
+
+def test_an_answer_that_is_not_json_is_a_contract_failure(fake):
+    res = sc.check(fake(raw=b"not json").url)
+    assert failed(res) == ["contract ticket-billing", "label mass ticket-billing"]
+
+
+# ---- reference ----------------------------------------------------------------------------------------------------------
+
+def reference_for(p_billing, mass=0.9):
+    """Reference label logprobs that give the server's own probabilities when p_billing is the server's top share."""
+    rest = (1 - p_billing)
+    probs = {"billing": p_billing, "shipping": rest * 0.7, "security": rest * 0.3}
+    return {"team": {k: math.log(v * mass) for k, v in probs.items()}}
+
+
+def server_billing_probability():
+    return softmax(LOGITS["charged"])[0]
+
+
+def test_a_matching_reference_passes_and_a_far_one_fails(fake):
+    p = softmax(LOGITS["charged"])
+    labels = ["billing", "shipping", "security"]
+    good = {"ticket-billing": {"team": {k: math.log(v * 0.9) for k, v in zip(labels, p)}}}
+    res = sc.check(fake().url, reference=good)
+    assert failed(res) == [] and by_name(res)["reference ticket-billing"].status == "pass"
+    flipped = {"ticket-billing": {"team": {k: math.log(v * 0.9) for k, v in zip(labels, reversed(p))}}}
+    r = by_name(sc.check(fake().url, reference=flipped))["reference ticket-billing"]
+    assert r.status == "fail" and "top label differs" in r.detail
+    off_mass = {"ticket-billing": {"team": {k: math.log(v * 0.4) for k, v in zip(labels, p)}}}
+    r = by_name(sc.check(fake().url, reference=off_mass, max_mass_diff=0.1))["reference ticket-billing"]
+    assert r.status == "fail" and "label mass differs" in r.detail
+    assert by_name(sc.check(fake().url, reference=off_mass, max_mass_diff=0.6))["reference ticket-billing"].status == "pass"
+
+
+def test_a_reference_for_no_running_case_fails(fake):
+    res = sc.check(fake().url, reference={"other": {"team": {"a": -1.0, "b": -2.0}}})
+    assert failed(res) == ["reference"]
+
+
+def test_probability_difference_limit(fake):
+    p = softmax(LOGITS["charged"])
+    labels = ["billing", "shipping", "security"]
+    nearly = [p[0] - 0.2, p[1] + 0.1, p[2] + 0.1]
+    ref = {"ticket-billing": {"team": {k: math.log(v * 0.9) for k, v in zip(labels, nearly)}}}
+    assert by_name(sc.check(fake().url, reference=ref, max_prob_diff=0.1))["reference ticket-billing"].status == "fail"
+    assert by_name(sc.check(fake().url, reference=ref, max_prob_diff=0.3))["reference ticket-billing"].status == "pass"
+
+
+def test_reference_arithmetic():
+    probs, mass = sc.reference_probabilities({"a": math.log(0.3), "b": math.log(0.1)})
+    assert probs["a"] == pytest.approx(0.75) and probs["b"] == pytest.approx(0.25) and mass == pytest.approx(0.4)
+
+
+# ---- inputs -------------------------------------------------------------------------------------------------------------
+
+def test_label_token_check_uses_the_given_encoder(fake):
+    vocab = {"billing": [1], " billing": [2], "shipping": [3], " shipping": [4], "security": [5, 6], " security": [7], "answer": [8], " answer": [9],
+             "retrieve": [10], " retrieve": [11], "stop": [12], " stop": [13]}
+    res = sc.check(fake().url, encode=vocab.__getitem__)
+    r = by_name(res)["label tokens"]
+    assert r.status == "fail" and "security" in r.detail
+
+
+def test_cases_file_is_validated(tmp_path):
+    p = tmp_path / "c.json"
+    p.write_text(json.dumps({"cases": [{"name": "a", "state": "s", "questions": {"q": {"type": "box", "instructions": "x"}}}]}))
+    with pytest.raises(sc.SpeechCheckError, match="box"):
+        sc.load_cases(str(p))
+    p.write_text(json.dumps({"cases": [{"name": "a", "state": "s", "questions": {"q": {"type": "noul", "instructions": "x"}}},
+                                        {"name": "a", "state": "s", "questions": {"q": {"type": "noul", "instructions": "x"}}}]}))
+    with pytest.raises(sc.SpeechCheckError, match="repeated"):
+        sc.load_cases(str(p))
+    p.write_text(json.dumps({"cases": [{"name": "a", "state": "s", "questions": {"q": {"type": "noul", "instructions": "x"}}}]}))
+    assert [c.name for c in sc.load_cases(str(p))] == ["a"]
+    with pytest.raises(sc.SpeechCheckError):
+        sc.load_cases(str(tmp_path / "missing.json"))
+
+
+def test_reference_file_is_validated(tmp_path):
+    p = tmp_path / "r.json"
+    for bad in ({"schema": 2, "source": "s", "cases": {}}, {"schema": 1, "cases": {}},
+                {"schema": 1, "source": "s", "cases": {"c": {"q": {"a": 0.5, "b": -1.0}}}},
+                {"schema": 1, "source": "s", "cases": {"c": {"q": {"a": -1.0}}}}):
+        p.write_text(json.dumps(bad))
+        with pytest.raises(sc.SpeechCheckError):
+            sc.load_reference(str(p))
+    p.write_text(json.dumps({"schema": 1, "source": "s", "cases": {"c": {"q": {"a": -1.0, "b": -2.0}}}}))
+    assert sc.load_reference(str(p)) == {"c": {"q": {"a": -1.0, "b": -2.0}}}
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:8000", "http://127.0.0.1:8101", "http://127.0.0.1", "http://example.com:9000", "https://127.0.0.1:9000"])
+def test_addresses_speech_check_refuses_are_refused_before_anything_is_sent(url):
+    with pytest.raises(sc.SpeechCheckError):
+        sc.check(url)
+
+
+def test_bad_options_are_refused(fake):
+    f = fake()
+    for kw in ({"repeats": -1}, {"repeats": 99}, {"repeat_tol": -1.0}, {"min_mass": float("nan")}):
+        with pytest.raises(sc.SpeechCheckError):
+            sc.check(f.url, **kw)
+    assert f.calls == 0
+
+
+# ---- the command --------------------------------------------------------------------------------------------------------
+
+def test_command_prints_checks_and_the_not_checked_list_and_exits_by_result(fake):
+    args = sc.parser().parse_args([fake().url])
+    out = io.StringIO()
+    assert sc.run(args, out) == 0
+    text = out.getvalue()
+    assert "systemone-check at" in text and "not checked" in text and "no --reference was given" in text and "no --tokenizer was given" in text
+    assert "carries no logprobs" in text
+    args = sc.parser().parse_args([fake(status=501).url])
+    assert sc.run(args, io.StringIO()) == 1
+
+
+def test_command_json_and_refusal_exit_code(fake, capsys):
+    out = io.StringIO()
+    assert sc.run(sc.parser().parse_args([fake().url, "--json"]), out) == 0
+    doc = json.loads(out.getvalue())
+    assert doc["passed"] is True and doc["rule"]["sum_tolerance"] == contract.SUM_TOLERANCE and doc["not_checked"]
+    assert sc.run(sc.parser().parse_args(["http://127.0.0.1:8000"]), io.StringIO()) == 2
+    assert "8000" in capsys.readouterr().err
+
+
+def test_reported_logprobs_remove_the_not_checked_line(fake):
+    out = io.StringIO()
+    sc.run(sc.parser().parse_args([fake(logprobs=0.0).url]), out)
+    assert "carries no logprobs" not in out.getvalue()
+
+
+def test_the_subcommand_is_registered():
+    import subprocess, sys
+    p = subprocess.run([sys.executable, "-m", "orchard.cli", "systemone-check", "--help"], capture_output=True, text=True)
+    assert p.returncode == 0 and "--expect-501" in p.stdout
