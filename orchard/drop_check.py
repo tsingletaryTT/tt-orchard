@@ -235,6 +235,10 @@ def _moe_layers(tc: dict, n_layers: int | None, reasons: list, moe_type: bool = 
     in every layer whatever `decoder_sparse_step` or `mlp_only_layers` say (its classes do not read them), and its config class defaults
     num_experts to 512, so a config.json without the key still counts as mixture-of-experts."""
     experts = tc.get("num_experts", 1 if moe_type else 0)
+    if moe_type and (isinstance(experts, bool) or not isinstance(experts, int) or experts <= 0):
+        # qwen4_moe's config raises for num_experts <= 0, so 0, null and false are errors here and not "no experts" (PR 905 review)
+        reasons.append(f"num_experts is {_show(experts)}; a {tc.get('model_type', 'qwen4_moe')} config needs a positive whole number")
+        return []
     if experts in (None, 0):
         return []
     if isinstance(experts, bool) or not isinstance(experts, int) or experts < 0:

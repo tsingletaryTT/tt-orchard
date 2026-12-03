@@ -802,3 +802,20 @@ def test_the_exp_type_keeps_its_scheduling_rule():
     cfg = qwen4_dense()
     cfg["text_config"].update({"num_experts": 8, "decoder_sparse_step": 2})
     assert "mixture-of-experts layers (32 of 64)" in " ".join(verdict(cfg)["reasons"])
+
+
+@pytest.mark.parametrize("bad", [0, None, False, True, -3, 2.5, "8", [], {}])
+def test_a_moe_type_refuses_an_explicit_expert_count_that_is_not_a_positive_whole_number(bad):
+    """transformers' qwen4_moe config raises for num_experts <= 0; 0, null and false must not read as 'no experts' (Copilot, PR 905)."""
+    cfg = pr_moe()
+    cfg["text_config"]["num_experts"] = bad
+    reasons = verdict(cfg)["reasons"]
+    assert any(r.startswith("num_experts is") for r in reasons), reasons
+    assert not any("mixture-of-experts layers" in r for r in reasons)
+
+
+def test_a_legacy_type_still_reads_zero_or_null_experts_as_a_dense_model():
+    for v in (0, None):
+        cfg = qwen4_dense()
+        cfg["text_config"]["num_experts"] = v
+        assert not any(r.startswith("num_experts is") for r in verdict(cfg)["reasons"])
