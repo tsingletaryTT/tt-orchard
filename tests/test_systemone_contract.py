@@ -168,3 +168,33 @@ def test_an_integer_too_large_for_a_float_is_a_problem_and_not_a_crash():
     d = answer()
     d["diagnostics"]["team"]["label_mass"] = 10 ** 400
     assert any("label_mass" in p for p in c.validate_response(d, request())[0])
+
+
+# ---- Copilot review of PR 908 ---------------------------------------------------------------------------------------------
+
+def test_a_distribution_outside_0_to_1_is_reported_before_any_arithmetic():
+    d = answer()
+    d["answers"]["team"]["probabilities"] = {"billing": 1e308, "shipping": 1e308}
+    problems, _ = c.validate_response(d, request())      # math.fsum would overflow on these two
+    assert any("outside 0 to 1" in p for p in problems)
+
+
+@pytest.mark.parametrize("choice", [[], {}, [1], {"a": 1}, 3, None, True])
+def test_a_choice_that_is_not_text_is_a_problem_and_not_a_crash(choice):
+    d = answer()
+    d["answers"]["team"]["choice"] = choice
+    problems, _ = c.validate_response(d, request())
+    assert any("choice" in p for p in problems)
+
+
+@pytest.mark.parametrize("junk", [[], {}, "x", 3, None, [[]], {"a": []}])
+def test_junk_in_every_answer_slot_never_raises(junk):
+    for path in (("answers", "team"), ("answers", "team", "probabilities"), ("answers", "team", "choice"), ("diagnostics", "team"),
+                 ("diagnostics", "team", "label_mass"), ("diagnostics", "team", "confidence"), ("diagnostics", "team", "logprobs"),
+                 ("diagnostics", "team", "argmax_is_label"), ("answers",), ("diagnostics",)):
+        d = answer()
+        node = d
+        for k in path[:-1]:
+            node = node[k]
+        node[path[-1]] = junk
+        c.validate_response(d, request())

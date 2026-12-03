@@ -407,6 +407,17 @@ def _systemone_load_reference(base: Path):
     return systemone_check.load_reference(str(base / "input.json"))
 
 
+def _systemone_answer(payload: bytes):
+    """A hostile /v1/systemone answer from a server: parsed the way `systemone_check` parses it, then judged by the contract. Never raises; the problems
+    come back as a list (the view is dropped because it can hold the hostile numbers)."""
+    from orchard import systemone_check, systemone_contract
+    doc = systemone_check._parse(payload)
+    req = systemone_contract.build_request("m", "s", {"team": {"type": "choice", "instructions": "x", "criteria": {"a": "", "b": ""}},
+                                                      "n": {"type": "noul", "instructions": "y"}})
+    problems, _ = systemone_contract.validate_response(doc, req) if isinstance(doc, dict) else ([str(doc)], {})
+    return problems
+
+
 def _plan_systemone_support(base: Path):
     """`plan.systemone_support` reads `config.json` of a checkpoint directory and never raises: a hostile file gives the verdict `unknown`."""
     from orchard import plan
@@ -1365,6 +1376,7 @@ READERS: list[Reader] = [
     Reader("audio_decision.load_category_rules", _audio_decision_load_category_rules, documented=(_SafeReadError,)),
     Reader("systemone_check.load_cases", _systemone_load_cases, documented=(_SpeechCheckError,)),
     Reader("systemone_check.load_reference", _systemone_load_reference, documented=(_SpeechCheckError,)),
+    Reader("systemone_contract.validate_response (hostile server answer)", _systemone_answer, feed="bytes"),
     Reader("plan.systemone_support", _plan_systemone_support, rel="config.json"),
     Reader("tier_plan.load_skew_file", _tier_plan_load_skew_file, documented=(_TierPlanError,)),
     Reader("ledger.read_entries",_ledger_read_entries, suffix=b"\n", documented=(_LedgerCorrupt,)),

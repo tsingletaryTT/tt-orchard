@@ -268,6 +268,7 @@ def validate_response(doc, request: dict) -> tuple[list[str], dict]:
         bad = [k for k, v in probs.items() if not 0.0 <= v <= 1.0]
         if bad:
             problems.append(f"{name}: probabilities outside 0 to 1 for {bad}")
+            continue                                        # no arithmetic on an out-of-range distribution (1e308 + 1e308 overflows fsum)
         if len(probs) != expected_label_count(q):
             problems.append(f"{name}: {len(probs)} probabilities for {expected_label_count(q)} labels")
         want = expected_labels(q)
@@ -279,7 +280,7 @@ def validate_response(doc, request: dict) -> tuple[list[str], dict]:
         top = max(probs.values())
         if q["type"] == "choice":
             choice = a.get("choice")
-            if choice not in probs:
+            if not isinstance(choice, str) or choice not in probs:
                 problems.append(f"{name}: choice {choice!r} is not one of the labels")
             elif probs[choice] < top - TIE_TOLERANCE:
                 problems.append(f"{name}: choice {choice!r} is not the label with the largest probability")

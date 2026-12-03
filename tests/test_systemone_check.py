@@ -376,3 +376,46 @@ def test_expect_501_does_not_excuse_other_errors(fake):
 
 def test_a_label_mass_that_moves_between_calls_fails_repeat(fake):
     assert failed(sc.check(fake(mass_jitter=True).url)) == ["repeat"]
+
+
+# ---- Copilot review of PR 908 ---------------------------------------------------------------------------------------------
+
+def test_a_reference_case_with_no_questions_is_refused_by_the_file_reader(tmp_path):
+    p = tmp_path / "r.json"
+    p.write_text(json.dumps({"schema": 1, "source": "s", "cases": {"ticket-billing": {}}}))
+    with pytest.raises(sc.SpeechCheckError, match="at least one question"):
+        sc.load_reference(str(p))
+
+
+def test_a_reference_that_compares_nothing_does_not_pass(fake):
+    # check() is also a library entry point: an empty per-case reference must fail there, not pass with zero comparisons
+    res = sc.check(fake().url, reference={"ticket-billing": {}})
+    r = by_name(res)["reference ticket-billing"]
+    assert r.status == "fail" and "no questions" in r.detail
+
+
+def test_a_reference_for_a_question_the_case_lacks_fails(fake):
+    res = sc.check(fake().url, reference={"ticket-billing": {"nope": {"a": -1.0, "b": -2.0}}})
+    assert by_name(res)["reference ticket-billing"].status == "fail"
+
+
+@pytest.mark.parametrize("bad", [-1.0, 0.0, float("nan"), float("inf"), 86401.0, True, "5"])
+def test_timeout_is_bounded_before_anything_is_sent(fake, bad):
+    f = fake()
+    with pytest.raises(sc.SpeechCheckError, match="--timeout"):
+        sc.check(f.url, timeout=bad)
+    assert f.calls == 0
+
+
+def test_the_command_exits_2_for_a_bad_timeout(fake, capsys):
+    f = fake()
+    for t in ("-1", "nan", "inf", "0", "86401"):
+        assert sc.run(sc.parser().parse_args([f.url, "--timeout", t]), io.StringIO()) == 2
+    assert f.calls == 0 and "--timeout" in capsys.readouterr().err
+
+
+def test_a_reference_schema_of_true_is_refused(tmp_path):
+    p = tmp_path / "r.json"
+    p.write_text('{"schema": true, "source": "s", "cases": {"c": {"q": {"a": -1.0, "b": -2.0}}}}')
+    with pytest.raises(sc.SpeechCheckError):
+        sc.load_reference(str(p))

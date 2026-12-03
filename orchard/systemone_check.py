@@ -47,7 +47,7 @@ from dataclasses import dataclass
 
 from orchard import safeio, systemone_contract as contract
 from orchard.speech_check import (FORBIDDEN_PORTS, JSON_LIMIT, Result, SpeechCheckError, _clip, _Failed, _health, _models, _request,  # noqa: F401
-                                  model_ids_of, parse_base_url)
+                                  model_ids_of, parse_base_url, _check_timeout)
 
 DEFAULT_MIN_MASS = 0.5
 DEFAULT_REPEATS = 2
@@ -121,11 +121,13 @@ def load_reference(path: str) -> dict:
         doc = safeio.read_json(path, max_bytes=FILE_LIMIT, expect=dict)
     except (safeio.SafeReadError, OSError) as exc:
         raise SpeechCheckError(f"--reference {path}: {exc}") from None
-    if doc.get("schema") != 1 or not isinstance(doc.get("source"), str) or not isinstance(doc.get("cases"), dict):
+    if type(doc.get("schema")) is not int or doc["schema"] != 1 or not isinstance(doc.get("source"), str) or not isinstance(doc.get("cases"), dict):
         raise SpeechCheckError('--reference: needs {"schema": 1, "source": text, "cases": {...}}')
     for case, qs in doc["cases"].items():
         if not isinstance(qs, dict):
             raise SpeechCheckError(f"--reference: case {case[:40]!r} must map question names to label logprobs")
+        if not qs:
+            raise SpeechCheckError(f"--reference: case {case[:40]!r} must hold at least one question")
         for q, lps in qs.items():
             if (not isinstance(lps, dict) or not 2 <= len(lps) <= contract.MAX_CHOICE_LABELS
                     or not all(isinstance(k, str) and contract._number(v) and v <= 1e-6 for k, v in lps.items())):
@@ -222,6 +224,7 @@ def check(url: str, *, model: str | None = None, cases: list[Case] | None = None
           max_mass_diff: float = DEFAULT_MAX_MASS_DIFF, expect_501: bool = False, encode=None, timeout: float = 600.0) -> list[Result]:
     """The results of every check. Raises SpeechCheckError for a bad address or option, before anything is sent."""
     host, port = parse_base_url(url)
+    timeout = _check_timeout(timeout)
     if not 0 <= repeats <= MAX_REPEATS:
         raise SpeechCheckError(f"--repeats must be 0 to {MAX_REPEATS}")
     for name, val in (("--repeat-tol", repeat_tol), ("--min-mass", min_mass), ("--max-prob-diff", max_prob_diff), ("--max-mass-diff", max_mass_diff)):
@@ -303,6 +306,9 @@ def check(url: str, *, model: str | None = None, cases: list[Case] | None = None
         for c in cases:
             ref = reference.get(c.name)
             if ref is None or c.name not in answers:
+                continue
+            if not ref:                                    # a library caller can pass what the file reader refuses
+                results.append(Result(f"reference {c.name}", "fail", "the reference for this case holds no questions, so nothing was compared"))
                 continue
             problems, numbers = compare_to_reference(answers[c.name], ref, max_prob_diff, max_mass_diff)
             results.append(Result(f"reference {c.name}", "fail" if problems else "pass",

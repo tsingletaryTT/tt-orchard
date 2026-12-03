@@ -59,6 +59,12 @@ MUTATIONS = {
     "check-reference-must-match-a-case": (C, "        if not any(r.name.startswith(\"reference \") for r in results):", "        if False:", UC),
     "check-reference-arithmetic": (C, "    return {k: v / norm for k, v in exps.items()}, math.exp(top) * norm", "    return {k: v / norm for k, v in exps.items()}, norm", UC),
     "check-not-checked-logprobs": (C, "    if not reports_logprobs:", "    if False:", UC),
+    "check-reference-empty-case-file": (C, '        if not qs:\n            raise SpeechCheckError(f"--reference: case', '        if False:\n            raise SpeechCheckError(f"--reference: case', UC),
+    "check-reference-empty-case-library": (C, "            if not ref:                                    # a library caller", "            if False:                                    # a library caller", UC),
+    "check-timeout-bound": (C, "    timeout = _check_timeout(timeout)\n", "", UC),
+    "check-reference-schema-type": (C, 'if type(doc.get("schema")) is not int or doc["schema"] != 1 or', 'if doc.get("schema") != 1 or', UC),
+    "answer-no-arithmetic-out-of-range": (K, "            continue                                        # no arithmetic on an out-of-range", "            pass                                        # no arithmetic on an out-of-range", UK),
+    "answer-choice-is-text": (K, "            if not isinstance(choice, str) or choice not in probs:", "            if choice not in probs:", UK),
     "check-option-bounds": (C, "        if not contract._number(val) or val < 0:", "        if False:", UC),
     "plan-systemone-verdict": (P, "    verdict, arch = systemone_contract.architectures_support(archs)", "    verdict, arch = 'served', None", UP),
 }
