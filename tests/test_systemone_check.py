@@ -497,3 +497,9 @@ def test_tokenizer_and_reference_that_ran_leave_the_not_checked_list(fake):
     results = sc.check(fake().url, encode=lambda t: [abs(hash(t.strip())) % 1000 + 5], repeats=0)
     lines = " | ".join(sc.not_checked(results, reference_given=False, tokenizer_given=True, custom_cases=False, repeats=0))
     assert "label tokenization" not in lines and "--repeats 0 was given" in lines
+
+
+def test_a_tokenizer_given_to_a_run_that_ended_early_is_listed_with_the_reason(fake):
+    results = sc.check(fake(status=501).url, expect_501=True, encode=lambda t: [1])
+    lines = " | ".join(sc.not_checked(results, reference_given=False, tokenizer_given=True, custom_cases=False, repeats=2))
+    assert "label tokenization: --tokenizer was given but the run ended early: HTTP 501 was expected" in lines
