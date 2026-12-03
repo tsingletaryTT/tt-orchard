@@ -724,3 +724,59 @@ def test_no_guidance_names_a_script_that_does_not_exist():
                  for p in root.glob(pattern)
                  if p.name not in ("project-log.md", "test_drop_check.py") and "reference_venv.sh" in p.read_text(encoding="utf-8", errors="replace")]
     assert offenders == []
+
+
+# ---- transformers' own Qwen4 types (PR 51678, merged 2026-12-03) ------------------------------------------------------
+
+def pr_dense():
+    cfg = load("qwen4-pr51678-dense-defaults.json")
+    cfg.pop("_source", None)
+    return cfg
+
+
+def pr_moe():
+    cfg = load("qwen4-pr51678-moe-defaults.json")
+    cfg.pop("_source", None)
+    return cfg
+
+
+def test_the_moe_type_is_a_qwen4_type_and_gets_the_moe_reason_not_the_unknown_type_reason():
+    out = verdict(pr_moe())
+    text = " ".join(out["reasons"])
+    assert "neither Qwen3.8's" not in text
+    assert "mixture-of-experts layers (40 of 40)" in text
+    assert out["route"] == "full-port"
+
+
+def test_a_moe_config_is_not_asked_for_an_intermediate_size_it_does_not_have():
+    out = verdict(pr_moe())
+    assert "intermediate_size is missing from the config" not in out["reasons"]
+
+
+def test_a_dense_config_still_needs_its_intermediate_size():
+    cfg = pr_dense()
+    cfg["text_config"].pop("intermediate_size")
+    assert "intermediate_size is missing from the config" in verdict(cfg)["reasons"]
+
+
+def test_the_flat_moe_text_type_is_also_recognised():
+    cfg = pr_moe()
+    flat = dict(cfg["text_config"], architectures=["Qwen4MoeForCausalLM"])
+    out = dc.classify("Qwen/Qwen4-35B-A3B", REV, files_for(flat))
+    assert "neither Qwen3.8's" not in " ".join(out["reasons"])
+
+
+def test_a_moe_config_that_omits_num_experts_still_counts_every_layer_as_moe():
+    cfg = pr_moe()
+    cfg["text_config"].pop("num_experts")
+    assert "mixture-of-experts layers (40 of 40)" in " ".join(verdict(cfg)["reasons"])
+
+
+def test_the_dense_defaults_of_the_pr_raise_no_missing_key_reason():
+    missing = [r for r in verdict(pr_dense())["reasons"] if "missing" in r]
+    assert missing == [dc.NO_CAPABILITIES] or all("capabilities" in r for r in missing)
+
+
+def test_the_pr_fixtures_state_that_they_are_not_published_configs():
+    for n in ("qwen4-pr51678-dense-defaults.json", "qwen4-pr51678-moe-defaults.json"):
+        assert "NOT a published config" in load(n)["_source"]
