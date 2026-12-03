@@ -31,13 +31,16 @@ gozer acquire --chips 1 --who "claude:speech-check-repeat" --reason "Voxtral TTS
 Start neither container until both acquisitions report a granted lease (exit 0 and a `lease_id`). If a call exits 10 it prints a ticket. Do other work, then repeat that same `acquire` with `--ticket <ticket>` added, sleeping a few seconds between calls and retrying at least every 10 minutes (an unretried ticket moves back, and one idle for an hour is dropped: exit 13, so take a new ticket). Do not use `gozer wait`. If you hold one lease while the other queues, say so in the run notes; the held board is idle until both are granted.
 
 ```bash
-# 2. Read the device indices from the granted leases, one lease at a time.
-gozer env <mini-lease-id>      # note the device index it names (TT_VISIBLE_DEVICES)
-gozer env <tts-lease-id>       # the index on the other board
+# 2. Read the device indices from each granted lease. `gozer env` prints two lines:
+#      export TT_VISIBLE_DEVICES=<PCI addresses of the leased chips>   (what tt-smi and the driver filter on; not used by tt-model serve)
+#      export TT_LAB_DEVICES=<chip indices of the leased chips>        (what tt-model serve --device-id takes)
+#    On this box a request for 1 chip returns a whole 2-chip board, so each lease names two chip indices. Use the first index of each.
+gozer env <mini-lease-id>
+gozer env <tts-lease-id>
 
-# 3. Serve each bundle on the first device index of its own lease (the 2026-11-24 run used 0 and 2; do not assume that here).
-tt-model serve --local-only --detach --port 21000 --device-id <mini-device> apande-TT/mistralai-voxtral-mini-3b-2507-tt
-tt-model serve --local-only --detach --port 21001 --device-id <tts-device> apande-TT/mistralai-voxtral-4b-tts-2603-tt
+# 3. Serve each bundle on the first TT_LAB_DEVICES index of its own lease (the 2026-11-24 run used 0 and 2; do not assume that here).
+tt-model serve --local-only --detach --port 21000 --device-id <first TT_LAB_DEVICES index, Mini lease> apande-TT/mistralai-voxtral-mini-3b-2507-tt
+tt-model serve --local-only --detach --port 21001 --device-id <first TT_LAB_DEVICES index, TTS lease> apande-TT/mistralai-voxtral-4b-tts-2603-tt
 # wait for GET /health on each port to answer 200 (Mini under 40 s with cached weights; TTS about 12 minutes on a first start, much less when its kernel cache exists)
 ```
 
