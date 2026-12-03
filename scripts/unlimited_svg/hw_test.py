@@ -18,6 +18,7 @@ logits comparison, top-1 matches, and `verdict` with the thresholds used. Exit c
 """
 import argparse
 import json
+import math
 import sys
 import time
 import traceback
@@ -34,12 +35,68 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 LAYER_COS_MIN = 0.995
 LOGITS_COS_MIN = 0.995
 DECODE_LOGITS_COS_MIN = 0.99
+# A decode layer is one 1,280-vector, so one routing flip moves its cosine more than it moves a 1,060-row prefill layer. The CPU fp32 mirror
+# reaches 0.9942 at decode step 0 layer 11 on the shapes capture, and the first chip run reached 0.9926 (all 8 top-1 matches). 0.99 is the same
+# floor as the decode logits; a NaN, a sign flip or a wrong layer is far below it.
+DECODE_LAYER_COS_MIN = 0.99
 
 
 def cmp(a, b):
     a, b = a.double().flatten(), b.double().flatten()
     return {"cos": float(torch.nn.functional.cosine_similarity(a, b, dim=0)), "rel": float((a - b).norm() / b.norm()),
             "maxabs": float((a - b).abs().max())}
+
+
+def _finite(m):
+    return all(isinstance(v, (int, float)) and math.isfinite(v) for v in m.values())
+
+
+def compute_verdict(res, n_layers, full, decode_steps):
+    """The reasons a result fails (empty list: pass). Works on the result dict alone, so a saved result can be re-judged offline.
+    A comparison with a non-finite metric fails (NaN < threshold is false, so a plain threshold test would pass it). Every expected
+    prefill layer and every expected decode step and layer must be present, and every recorded prefill layer is held to LAYER_COS_MIN and every
+    recorded decode layer to DECODE_LAYER_COS_MIN, in partial runs (--layers N) too."""
+    why = []
+    for i in range(n_layers):
+        v = res.get("prefill", {}).get(i, res.get("prefill", {}).get(str(i)))
+        if v is None:
+            why.append(f"prefill layer {i} was not compared")
+        elif not _finite(v):
+            why.append(f"prefill layer {i} has a non-finite metric {v}")
+        elif v["cos"] < LAYER_COS_MIN:
+            why.append(f"prefill layer {i} cosine {v['cos']:.5f} < {LAYER_COS_MIN}")
+    for s in range(decode_steps):
+        rec = res.get("decode", {}).get(s, res.get("decode", {}).get(str(s)))
+        if rec is None:
+            why.append(f"decode step {s} was not run")
+            continue
+        for i in range(n_layers):
+            v = rec.get("layers", {}).get(i, rec.get("layers", {}).get(str(i)))
+            if v is None:
+                why.append(f"decode step {s} layer {i} was not compared")
+            elif not _finite(v):
+                why.append(f"decode step {s} layer {i} has a non-finite metric {v}")
+            elif v["cos"] < DECODE_LAYER_COS_MIN:
+                why.append(f"decode step {s} layer {i} cosine {v['cos']:.5f} < {DECODE_LAYER_COS_MIN}")
+        if full:
+            lg = rec.get("logits")
+            if lg is None or not _finite(lg):
+                why.append(f"decode step {s} logits missing or non-finite")
+            elif lg["cos"] < DECODE_LOGITS_COS_MIN:
+                why.append(f"decode step {s} logits cosine {lg['cos']:.5f} < {DECODE_LOGITS_COS_MIN}")
+    if full:
+        lp = res.get("logits_prefill")
+        if lp is None or not _finite({k: lp[k] for k in ("cos", "rel", "maxabs")}):
+            why.append("prefill logits missing or non-finite")
+        else:
+            if lp["top1"] != lp["ref_top1"]:
+                why.append("prefill top-1 differs from the reference")
+            if lp["cos"] < LOGITS_COS_MIN:
+                why.append(f"prefill logits cosine {lp['cos']:.5f} < {LOGITS_COS_MIN}")
+        ok = sum(1 for r in res.get("decode", {}).values() if r.get("match"))
+        if ok != decode_steps:
+            why.append(f"decode top-1 matched {ok} of {decode_steps} steps")
+    return why
 
 
 def main():
@@ -104,22 +161,10 @@ def main():
             res["decode"][s] = rec
         res["decode_seconds_per_step_with_readback"] = times
         # ---- verdict
-        why = []
-        for i, v in res["prefill"].items():
-            if v["cos"] < LAYER_COS_MIN:
-                why.append(f"prefill layer {i} cosine {v['cos']:.5f} < {LAYER_COS_MIN}")
-        if full:
-            if res["logits_prefill"]["top1"] != res["logits_prefill"]["ref_top1"]:
-                why.append("prefill top-1 differs from the reference")
-            if res["logits_prefill"]["cos"] < LOGITS_COS_MIN:
-                why.append(f"prefill logits cosine {res['logits_prefill']['cos']:.5f} < {LOGITS_COS_MIN}")
-            if ok != a.decode_steps:
-                why.append(f"decode top-1 matched {ok} of {a.decode_steps} steps")
-            for s, r in res["decode"].items():
-                if r["logits"]["cos"] < DECODE_LOGITS_COS_MIN:
-                    why.append(f"decode step {s} logits cosine {r['logits']['cos']:.5f} < {DECODE_LOGITS_COS_MIN}")
+        why = compute_verdict(res, a.layers, full, a.decode_steps)
         res["verdict"] = {"pass": not why, "reasons": why, "thresholds": {"layer_cos_min": LAYER_COS_MIN, "logits_cos_min": LOGITS_COS_MIN,
-                                                                           "decode_logits_cos_min": DECODE_LOGITS_COS_MIN}}
+                                                                           "decode_logits_cos_min": DECODE_LOGITS_COS_MIN,
+                                                                           "decode_layer_cos_min": DECODE_LAYER_COS_MIN}}
         code = 0 if not why else 1
     except Exception:  # noqa: BLE001 - the traceback goes into the result file
         res["crash"] = traceback.format_exc()

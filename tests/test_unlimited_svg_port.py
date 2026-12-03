@@ -121,9 +121,10 @@ def test_port_matches_the_mirror_prefill_and_decode(tiny, decode_attn, router):
 
 def test_port_refuses_bad_settings(tiny):
     W, path = tiny
-    for kw in ({"router": "cpu"}, {"decode_attn": "flash"}, {"max_len": 100}):
+    for kw in ({"router": "cpu"}, {"decode_attn": "flash"}, {"max_len": 100}, {"n_layers": 0}, {"n_layers": -1}, {"n_layers": 13}, {"n_layers": True},
+               {"n_layers": 2.0}):
         with pytest.raises(ValueError):
-            ttnn_port.UnlimitedSVGPort(fake_ttnn.FakeDevice(), str(path), log=lambda *a: None, n_layers=1, **kw)
+            ttnn_port.UnlimitedSVGPort(fake_ttnn.FakeDevice(), str(path), log=lambda *a: None, **{"n_layers": 1, **kw})
 
 
 def test_prompt_longer_than_cache_is_refused(tiny):

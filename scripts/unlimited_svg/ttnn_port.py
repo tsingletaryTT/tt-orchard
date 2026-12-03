@@ -90,6 +90,8 @@ def pad_to(n: int, m: int) -> int:
 class UnlimitedSVGPort:
     def __init__(self, dev, weights_path: str, *, max_len: int = 4096, expert_dtype: str = "bf16", router: str = "host",
                  decode_attn: str = "sdpa", n_layers: int = NL, log=print):
+        if type(n_layers) is not int or not 1 <= n_layers <= NL:       # 0 or a negative value would build an empty decoder
+            raise ValueError(f"n_layers must be a whole number from 1 to {NL}, got {n_layers!r}")
         ttnn = _ttnn()
         if router not in ("host", "device"):
             raise ValueError(f"router must be 'host' or 'device', got {router!r}")
