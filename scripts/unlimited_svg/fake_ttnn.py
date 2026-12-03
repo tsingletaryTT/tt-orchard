@@ -92,7 +92,78 @@ def install():
         sc = (qq @ _v(kc)[:, :, : p + 1].transpose(-1, -2)) * scale
         return _r((sc.softmax(-1) @ _v(vc)[:, :, : p + 1]).transpose(1, 2), "bf16")
     m.transformer = types.SimpleNamespace(scaled_dot_product_attention=sdpa, scaled_dot_product_attention_decode=sdpa_decode)
-    m.open_device = lambda device_id=0: FakeDevice()
+    # ---- ops added for the static decode ----
+    m.float32 = "fp32"
+    m.CoreGrid = lambda y, x: (y, x)
+    m.ShardStrategy = types.SimpleNamespace(HEIGHT="h")
+    m.ShardOrientation = types.SimpleNamespace(ROW_MAJOR="r")
+    m.create_sharded_memory_config = lambda **k: "sharded"
+    m.to_memory_config = lambda a, mc: a
+    m.synchronize_device = lambda dev: None
+    m.concat = lambda ts, dim=0: _r(torch.cat([_v(t) for t in ts], dim), _dt(*ts))
+    m.ge = lambda a, b: _r((_v(a) >= _v(b)).float(), _dt(a))
+    m.permute = lambda a, dims: FakeTensor(_v(a).permute(*dims).contiguous(), a.dtype)
+    m.sum = lambda a, dim, keepdim=False: _r(_v(a).sum(dim, keepdim=keepdim), _dt(a))
+    m.to_device = lambda a, dev=None, memory_config=None: FakeTensor(a.t.clone(), a.dtype)
+
+    def copy_host_to_device_tensor(host, dev, cq_id=0):
+        dev.t = host.t.clone()
+    m.copy_host_to_device_tensor = copy_host_to_device_tensor
+
+    def paged_update_cache(cache, x, update_idxs_tensor=None, page_table=None):
+        pos = int(_v(update_idxs_tensor).reshape(-1)[0])
+        cache.t[0, :, pos] = _v(x)[0, 0, : cache.t.shape[1]]                # x [1,1,heads,hd] -> cache [1,heads,S,hd] at pos
+    m.experimental = types.SimpleNamespace(paged_update_cache=paged_update_cache)
+
+    sdpa_list = m.transformer.scaled_dot_product_attention_decode
+
+    def sdpa_decode2(q, kc, vc, cur_pos=None, cur_pos_tensor=None, scale=None, **kw):
+        if cur_pos_tensor is not None:
+            cur_pos = [int(_v(cur_pos_tensor).reshape(-1)[0])]
+        return sdpa_list(q, kc, vc, cur_pos=cur_pos, scale=scale)
+    m.transformer.scaled_dot_product_attention_decode = sdpa_decode2
+
+    # ---- a recorded "trace": ops run as usual while recording and are put on a tape; replay runs the tape again on the current contents of the
+    # input tensors. While recording, a read back or an upload raises, as a real capture would not allow it.
+    state = {"cap": False, "tape": []}
+    forbidden_on_device = {"to_torch"}
+
+    def recorded(name, fn):
+        def w(*a, **k):
+            if state["cap"]:
+                if name in forbidden_on_device or (name == "from_torch" and k.get("device") is not None):
+                    raise RuntimeError(f"ttnn.{name} during trace capture")
+            out = fn(*a, **k)
+            if state["cap"]:
+                state["tape"].append((fn, a, k, out))
+            return out
+        return w
+    for name in ("linear", "matmul", "add", "multiply", "silu", "softmax", "typecast", "rms_norm", "reshape", "transpose", "slice", "embedding",
+                 "fill_cache", "update_cache", "topk", "concat", "ge", "permute", "sum", "to_memory_config", "to_torch", "from_torch"):
+        setattr(m, name, recorded(name, getattr(m, name)))
+    for holder, name in ((m.experimental, "paged_update_cache"), (m.transformer, "scaled_dot_product_attention"),
+                         (m.transformer, "scaled_dot_product_attention_decode")):
+        setattr(holder, name, recorded(name, getattr(holder, name)))
+
+    def begin_trace_capture(dev, cq_id=0):
+        state["cap"], state["tape"] = True, []
+        return 1
+    m.begin_trace_capture = begin_trace_capture
+
+    def end_trace_capture(dev, tid, cq_id=0):
+        state["cap"] = False
+    m.end_trace_capture = end_trace_capture
+
+    def execute_trace(dev, tid, cq_id=0, blocking=True):
+        assert not state["cap"]
+        for fn, a, k, out in state["tape"]:
+            r = fn(*a, **k)
+            for o, n in zip(out if isinstance(out, tuple) else (out,), r if isinstance(r, tuple) else (r,)):
+                if isinstance(o, FakeTensor):
+                    o.t, o.dtype = n.t, n.dtype
+    m.execute_trace = execute_trace
+
+    m.open_device = lambda device_id=0, **kw: FakeDevice()
     m.close_device = lambda dev: None
     sys.modules["ttnn"] = m
     return m

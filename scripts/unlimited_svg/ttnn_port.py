@@ -34,6 +34,20 @@ Design choices, each of which can be the first thing to break on a chip (see HAN
     a one-hot matmul adds them back to the token rows. Partial sums accumulate in float32 and become bf16 once.
     Decode touches 6 experts per layer (about 41 MB of weights per layer), prefill touches nearly all 64.
     Experts are separate 2-D tensors (`experts.<e>.gate_proj.weight` ...), bf16 by default, bfp8 optional.
+
+Static decode (`moe_decode="dense"` or `"dense_loop"`, plus `decode_static` and `enable_trace`; not yet run on a chip). The default decode reads the hidden
+state back for the host router at every MoE layer and writes the cache at a Python position, so it cannot be replayed as a ttnn trace. The static decode
+has no host traffic inside the step:
+  * the token id, the position (for the RoPE table row) and the cache index live in three small persistent device tensors; a step copies new values into
+    them and replays. The embedding row and the RoPE rows are looked up on the device (`ttnn.embedding`);
+  * the cache is written with `paged_update_cache(update_idxs_tensor=cur)` from a height-sharded one-core input, and `scaled_dot_product_attention_decode`
+    takes `cur_pos_tensor=cur` over the whole fixed-size cache (positions past `cur` are masked by the op);
+  * the router runs on the device: float32 logits and softmax, `ttnn.topk` of the bf16 probabilities for the sixth-largest value, a mask of probabilities at or
+    above it, and the float32 probabilities times that mask. Weights are not renormalised. A bf16 tie at the sixth value keeps one expert more than six;
+  * every expert runs on the token and the mask weights the sum (dense-masked, so the shapes are fixed). `dense` stacks the 64 experts as [1, 64, K, N]
+    tensors (three batched matmuls per layer, about 440 MB of weights read per layer per token, plus a second copy of the experts on the device);
+    `dense_loop` reuses the per-expert tensors (3 matmuls per expert, many small ops). Selecting only the six chosen experts needs a dispatch the first
+    version does not have, so the weight traffic per token is about 4.8 GB, not the 1.1 GB a sparse step would read.
 """
 from __future__ import annotations
 
@@ -89,7 +103,7 @@ def pad_to(n: int, m: int) -> int:
 # ---------------------------------------------------------------- the port ----------------------------------
 class UnlimitedSVGPort:
     def __init__(self, dev, weights_path: str, *, max_len: int = 4096, expert_dtype: str = "bf16", router: str = "host",
-                 decode_attn: str = "sdpa", n_layers: int = NL, log=print):
+                 decode_attn: str = "sdpa", n_layers: int = NL, moe_decode: str = "host", log=print):
         if type(n_layers) is not int or not 1 <= n_layers <= NL:       # 0 or a negative value would build an empty decoder
             raise ValueError(f"n_layers must be a whole number from 1 to {NL}, got {n_layers!r}")
         ttnn = _ttnn()
@@ -97,9 +111,13 @@ class UnlimitedSVGPort:
             raise ValueError(f"router must be 'host' or 'device', got {router!r}")
         if decode_attn not in ("sdpa", "matmul"):
             raise ValueError(f"decode_attn must be 'sdpa' or 'matmul', got {decode_attn!r}")
+        if moe_decode not in ("host", "dense", "dense_loop"):
+            raise ValueError(f"moe_decode must be 'host', 'dense' or 'dense_loop', got {moe_decode!r}")
         if max_len % 128:
             raise ValueError("max_len must be a multiple of 128 (the SDPA key chunk)")
         self.dev, self.log, self.router, self.decode_attn = dev, log, router, decode_attn
+        self.moe_decode, self.static = moe_decode, moe_decode != "host"
+        self.trace_id = None
         self.max_len, self.L = max_len, n_layers
         self.expert_dtype = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b}[expert_dtype]
         self.hifi4 = ttnn.init_device_compute_kernel_config(
@@ -132,6 +150,8 @@ class UnlimitedSVGPort:
         self.final_norm = self._norm_w("model.norm.weight")
         self.R = ttnn.from_torch(rotate_half_matrix().bfloat16(), device=self.dev, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
         self.layers = []
+        if self.static:
+            self._init_static()
         for i in range(self.L):
             p, a = f"model.layers.{i}.", f"model.layers.{i}.self_attn."
             d = {"in_norm": self._norm_w(p + "input_layernorm.weight"), "post_norm": self._norm_w(p + "post_attention_layernorm.weight"),
@@ -146,6 +166,11 @@ class UnlimitedSVGPort:
                 d["shared"] = {n: self._w(p + f"mlp.shared_experts.{n}_proj.weight") for n in ("gate", "up", "down")}
                 d["experts"] = [{n: self._w(p + f"mlp.experts.{e}.{n}_proj.weight", self.expert_dtype) for n in ("gate", "up", "down")}
                                 for e in range(NE)]
+                if self.static:
+                    d["gate_w32"] = ttnn.from_torch(d["gate_w_host"].float().t().contiguous(), device=self.dev, dtype=ttnn.float32,
+                                                    layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                if self.moe_decode == "dense":
+                    d["stack"] = {n: self._stack(p, n) for n in ("gate", "up", "down")}
             self.layers.append(d)
             self.log(f"loaded layer {i}")
 
@@ -307,3 +332,128 @@ class UnlimitedSVGPort:
                 tap(i, self._host(x)[0, 0, :1])
         self.pos = pos + 1
         return self._logits(x, 0)
+
+    # ---- static (traceable) decode ----------------------------------------------------------------------
+    def _stack(self, prefix, n):
+        """The 64 experts' `n` projection as one [1, 64, K, N] tensor (each [out, in] weight transposed), for the batched matmuls of `dense`."""
+        ttnn = _ttnn()
+        t = torch.stack([self.f.get_tensor(f"{prefix}mlp.experts.{e}.{n}_proj.weight").t().contiguous().bfloat16() for e in range(NE)]).unsqueeze(0)
+        return ttnn.from_torch(t, device=self.dev, dtype=self.expert_dtype, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def _init_static(self):
+        """Device tables and layouts the static step needs: the embedding table, the RoPE tables (one row per position) and the one-core sharded
+        layout `paged_update_cache` wants for its input."""
+        ttnn = _ttnn()
+        rm = lambda t: ttnn.from_torch(t, device=self.dev, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # noqa: E731
+        self.embed_dev, self.cos_dev, self.sin_dev = rm(self.embed_host), rm(self.cos_h), rm(self.sin_h)
+        self.kv_mc = ttnn.create_sharded_memory_config(shape=(TILE, HD), core_grid=ttnn.CoreGrid(y=1, x=1), strategy=ttnn.ShardStrategy.HEIGHT,
+                                                       orientation=ttnn.ShardOrientation.ROW_MAJOR, use_height_and_width_as_shard_shape=True)
+        self.in_dev = None
+
+    def _need_static(self):
+        if not self.static:
+            raise ValueError("the static decode needs moe_decode='dense' or 'dense_loop'")
+
+    def _host_inputs(self, token, pos):
+        """Host tensors (not on the device) for the three per-step inputs: token id, position as uint32 (table row) and as int32 (cache index)."""
+        ttnn = _ttnn()
+        i32 = lambda v, shape, dt: ttnn.from_torch(torch.tensor(v, dtype=torch.int32).reshape(shape), dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT)  # noqa: E731
+        return {"tok": i32(token, (1, 1), ttnn.uint32), "pos_u": i32(pos, (1, 1), ttnn.uint32), "cur": i32(pos, (1,), ttnn.int32)}
+
+    def _set_inputs(self, token, pos):
+        """Write the step's inputs into the persistent device tensors (created on the first call). A trace replays on these same buffers."""
+        ttnn = _ttnn()
+        h = self._host_inputs(token, pos)
+        if self.in_dev is None:
+            self.in_dev = {k: ttnn.to_device(v, self.dev) for k, v in h.items()}
+        else:
+            for k, v in h.items():
+                ttnn.copy_host_to_device_tensor(v, self.in_dev[k])
+
+    def _router_dense(self, d, x):
+        """The router for one token on the device. x [1,1,1,1280] bf16. Returns the dense weight row [1,1,1,64] float32: the softmax probability of each of the
+        six chosen experts, 0 for the others, not renormalised. Float32 logits and softmax as Hugging Face does; the top-6 threshold comes from the bf16
+        probabilities (ttnn.topk takes bf16) and the mask compares bf16 with bf16, so the sixth expert is always kept and a bf16 tie keeps one more."""
+        ttnn = _ttnn()
+        probs = ttnn.softmax(ttnn.linear(ttnn.typecast(x, ttnn.float32), d["gate_w32"], compute_kernel_config=self.hifi4), dim=-1)
+        pb = ttnn.typecast(probs, ttnn.bfloat16)
+        vals, _ = ttnn.topk(pb, TOPK, dim=-1, largest=True, sorted=True, stable=True)
+        kth = ttnn.slice(vals, (0, 0, 0, TOPK - 1), (1, 1, 1, TOPK))
+        mask = ttnn.typecast(ttnn.ge(pb, kth), ttnn.float32)
+        return ttnn.multiply(probs, mask)
+
+    def _moe_static(self, i, d, x):
+        """Routed experts plus shared MLP for one token, with no host traffic: every expert runs and the router's dense weight row scales the sum."""
+        ttnn = _ttnn()
+        dw = self._router_dense(d, x)
+        if self.moe_decode == "dense":
+            xr = ttnn.concat([x] * NE, dim=1)                                              # [1,64,1,1280]
+            st = d["stack"]
+            h = ttnn.multiply(ttnn.silu(ttnn.matmul(xr, st["gate"], compute_kernel_config=self.hifi4)), ttnn.matmul(xr, st["up"], compute_kernel_config=self.hifi4))
+            y = ttnn.typecast(ttnn.matmul(h, st["down"], compute_kernel_config=self.hifi4), ttnn.float32)   # [1,64,1,1280]
+            wb = ttnn.permute(ttnn.transpose(dw, 2, 3), (0, 2, 1, 3))                       # [1,1,1,64] -> [1,64,1,1]
+            routed = ttnn.sum(ttnn.multiply(y, wb), dim=1, keepdim=True)                    # [1,1,1,1280] float32
+        else:
+            routed = None
+            for e in range(NE):
+                ye = ttnn.typecast(self._mlp(x, d["experts"][e]), ttnn.float32)
+                part = ttnn.multiply(ye, ttnn.slice(dw, (0, 0, 0, e), (1, 1, 1, e + 1)))
+                routed = part if routed is None else ttnn.add(routed, part)
+        return ttnn.add(ttnn.typecast(routed, ttnn.bfloat16), self._mlp(x, d["shared"]))
+
+    def _attn_static(self, i, d, h, cos, sin, cur):
+        ttnn = _ttnn()
+        heads = lambda t: ttnn.reshape(t, (1, 1, NH, HD))                                  # noqa: E731
+        q, k, v = heads(self._lin(h, d["q"])), heads(self._lin(h, d["k"])), heads(self._lin(h, d["v"]))
+        q, k = self._rope(q, cos, sin), self._rope(k, cos, sin)
+        ttnn.experimental.paged_update_cache(self.kc[i], ttnn.to_memory_config(k, self.kv_mc), update_idxs_tensor=cur)
+        ttnn.experimental.paged_update_cache(self.vc[i], ttnn.to_memory_config(v, self.kv_mc), update_idxs_tensor=cur)
+        o = ttnn.transformer.scaled_dot_product_attention_decode(q, self.kc[i], self.vc[i], cur_pos_tensor=cur, scale=HD ** -0.5)
+        return self._lin(ttnn.reshape(o, (1, 1, 1, H)), d["o"])
+
+    def _graph(self, tap=None):
+        """One decode step on device tensors only; returns the logits tensor [1,1,1,129280]. Everything it reads is in `self.in_dev` or a weight."""
+        ttnn = _ttnn()
+        inp = self.in_dev
+        x = ttnn.reshape(ttnn.embedding(inp["tok"], self.embed_dev, layout=ttnn.TILE_LAYOUT), (1, 1, 1, H))
+        row = lambda tab: ttnn.reshape(ttnn.embedding(inp["pos_u"], tab, layout=ttnn.TILE_LAYOUT), (1, 1, 1, HD))  # noqa: E731
+        cos, sin = row(self.cos_dev), row(self.sin_dev)
+        for i, d in enumerate(self.layers):
+            x = ttnn.add(x, self._attn_static(i, d, self._rms(x, d["in_norm"]), cos, sin, inp["cur"]))
+            h = self._rms(x, d["post_norm"])
+            x = ttnn.add(x, self._mlp(h, d["mlp"]) if i == 0 else self._moe_static(i, d, h))
+            if tap:
+                tap(i, self._host(x)[0, 0, :1])
+        return self._lin(self._rms(x, self.final_norm), self.lm_head)
+
+    def decode_static(self, token: int, traced: bool = False, tap=None) -> torch.Tensor:
+        """One token at the next position through the static graph, eager or replayed from the trace. Returns logits [129280] float32.
+        `tap` (eager only) reads back every layer."""
+        ttnn = _ttnn()
+        self._need_static()
+        pos = self.pos
+        if pos >= self.max_len:
+            raise ValueError("KV cache is full")
+        if traced and (self.trace_id is None or tap):
+            raise ValueError("call enable_trace() first, and do not tap a traced step")
+        self._set_inputs(token, pos)
+        if traced:
+            ttnn.execute_trace(self.dev, self.trace_id, cq_id=0, blocking=True)
+            out = self.t_out
+        else:
+            out = self._graph(tap)
+        self.pos = pos + 1
+        return self._host(out).reshape(-1)[:VOCAB]
+
+    def enable_trace(self):
+        """Compile the step once, then capture it as a trace on the persistent input tensors. Call after `prefill` (the compile run writes one stale cache row
+        at the current position, which the real step at that position overwrites before reading). The device needs a trace region (open_device(trace_region_size=...))."""
+        ttnn = _ttnn()
+        self._need_static()
+        self._set_inputs(0, self.pos)
+        self._graph()
+        ttnn.synchronize_device(self.dev)
+        self.trace_id = ttnn.begin_trace_capture(self.dev, cq_id=0)
+        self.t_out = self._graph()
+        ttnn.end_trace_capture(self.dev, self.trace_id, cq_id=0)
+        ttnn.synchronize_device(self.dev)
