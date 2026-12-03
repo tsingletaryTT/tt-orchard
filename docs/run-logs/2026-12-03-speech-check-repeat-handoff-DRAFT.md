@@ -22,14 +22,23 @@ Each board here holds two chips, so a request for one chip gets a whole board. T
 Ports below are 21000 and 21001; pick others if those are in use. Never 8000, 8100 to 8103, 20000 or 20100.
 
 ```bash
-# one lease per board (two boards for both bundles)
-gozer acquire --chips 1 --who "claude:speech-check-repeat" --reason "Voxtral Mini under speech-check --repeat"   # note the lease id and its chips
-gozer acquire --chips 1 --who "claude:speech-check-repeat" --reason "Voxtral TTS under speech-check --repeat"    # second board
+# 1. One lease per board, each under a durable owner pid (a shell that stays alive for the whole run; $$ is the pid of that shell).
+#    Use --json and read lease_id. Each call can queue (exit 10 with a ticket) or refuse.
+gozer acquire --chips 1 --who "claude:speech-check-repeat" --reason "Voxtral Mini under speech-check --repeat" --owner-pid $$ --json
+gozer acquire --chips 1 --who "claude:speech-check-repeat" --reason "Voxtral TTS under speech-check --repeat" --owner-pid $$ --json
+```
 
-# serve (device ids: the first chip of each leased board; the last run used 0 and 2)
-tt-model serve --local-only --detach --port 21000 --device-id 0 apande-TT/mistralai-voxtral-mini-3b-2507-tt
-tt-model serve --local-only --detach --port 21001 --device-id 2 apande-TT/mistralai-voxtral-4b-tts-2603-tt
-# wait for GET /health on each port to answer 200 (Mini under 40 s with cached weights; TTS about 12 min on a first start, much less when its kernel cache exists)
+Start neither container until both acquisitions report a granted lease (exit 0 and a `lease_id`). If a call exits 10 it prints a ticket. Do other work, then repeat that same `acquire` with `--ticket <ticket>` added, sleeping a few seconds between calls and retrying at least every 10 minutes (an unretried ticket moves back, and one idle for an hour is dropped: exit 13, so take a new ticket). Do not use `gozer wait`. If you hold one lease while the other queues, say so in the run notes; the held board is idle until both are granted.
+
+```bash
+# 2. Read the device indices from the granted leases, one lease at a time.
+gozer env <mini-lease-id>      # note the device index it names (TT_VISIBLE_DEVICES)
+gozer env <tts-lease-id>       # the index on the other board
+
+# 3. Serve each bundle on the first device index of its own lease (the 2026-11-24 run used 0 and 2; do not assume that here).
+tt-model serve --local-only --detach --port 21000 --device-id <mini-device> apande-TT/mistralai-voxtral-mini-3b-2507-tt
+tt-model serve --local-only --detach --port 21001 --device-id <tts-device> apande-TT/mistralai-voxtral-4b-tts-2603-tt
+# wait for GET /health on each port to answer 200 (Mini under 40 s with cached weights; TTS about 12 minutes on a first start, much less when its kernel cache exists)
 ```
 
 If `tt-model serve` says the image is not loaded (it was not needed on 2026-12-03), use the retag steps from `2026-11-24-voxtral-chip-run.md`: pull the bundle, read the new image id from `docker events` (the `load` event), `docker tag <id> <the tag tt-model names in its error>`, pull again so tt-model records the image id, then serve with `--local-only`.
@@ -65,7 +74,10 @@ Expected total: about 5 minutes of requests after both servers answer `/health`,
 - Host load average at the start and end of each series, and whether another process used the board (`tt-model ps`, `docker ps`). The earlier stalls did not line up with host load, so record it again.
 - If stalls appear, the offsets between them (a fixed period points to a background task such as the warm-up the container log mentions) and the container log lines around those times (`docker logs --since`).
 - The three JSON files, kept with the run log. Firmware and tt-kmd versions.
-- Release both leases (`gozer release <lease>`), stop the containers with `tt-model stop`.
+- Shut down in this order. `gozer release` resets the chips and refuses while a device is still open, so the containers go first.
+  1. `tt-model stop apande-TT/mistralai-voxtral-mini-3b-2507-tt` and `tt-model stop apande-TT/mistralai-voxtral-4b-tts-2603-tt`.
+  2. Confirm with `tt-model ps` and `docker ps` that no container for either bundle remains. A stop command can return before the device is released, and gozer's own view can show the chip as claimed for a while, so docker is the evidence.
+  3. Then `gozer release <mini-lease-id>` and `gozer release <tts-lease-id>`. Each release takes about 42 s because it resets the board.
 
 ## What this run cannot show
 

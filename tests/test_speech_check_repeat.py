@@ -225,3 +225,46 @@ def test_the_speech_to_text_command_passes_max_seconds_through(clip):
     with Fake(delays=[0.0, 0.3, 0.3]) as f:
         code, out = run(["--task", "speech-to-text", f.url, "--clip", str(clip), "--expect", "I have a dream", "--repeat", "2", "--max-seconds", "0.1"])
     assert code == 1 and "over --max-seconds" in out
+
+
+# ---- the words of each repeated WAV (Copilot review of PR 907) -----------------------------------------------------------------
+
+
+class _Words(dict):
+    """A fake's config whose `text` is right for the first `good` reads and wrong after that."""
+
+    def __init__(self, cfg, good):
+        super().__init__(cfg)
+        self.good, self.reads = good, 0
+
+    def __getitem__(self, k):
+        if k == "text":
+            self.reads += 1
+            return TEXT if self.reads <= self.good else "completely different words here"
+        return super().__getitem__(k)
+
+
+def test_a_repeated_wav_whose_words_are_wrong_fails_the_series_when_an_asr_server_is_given():
+    with Fake() as tts_server, Fake(text=TEXT) as asr:
+        asr.cfg = _Words(asr.cfg, good=2)          # the ordinary request and the first series request are heard correctly
+        res = sc.check_text_to_speech(tts_server.url, TEXT, asr_url=asr.url, repeat=3, max_wer=0.15)
+    assert series(res, "transcribe speech").status == "pass"
+    r = series(res, "repeat speech")
+    assert r.status == "fail" and r.data["ok"] == 1 and "request 2" in r.detail and "word error rate" in r.detail
+
+
+def test_the_series_asr_time_is_not_counted_in_the_request_time():
+    with Fake() as tts_server, Fake(text=TEXT, delays=[0.0, 0.0, 0.4, 0.4]) as asr:
+        r = series(sc.check_text_to_speech(tts_server.url, TEXT, asr_url=asr.url, repeat=2), "repeat speech")
+    assert r.status == "pass" and r.data["max_seconds_seen"] < 0.3
+
+
+def test_without_an_asr_server_a_series_does_not_call_one():
+    with Fake() as tts_server:
+        assert series(sc.check_text_to_speech(tts_server.url, TEXT, repeat=2), "repeat speech").status == "pass"
+
+
+def test_a_repeated_wav_that_breaks_a_wav_rule_still_fails_when_the_asr_server_hears_the_words():
+    with Fake(wav=b"not a wav") as tts_server, Fake(text=TEXT) as asr:
+        r = series(sc.check_text_to_speech(tts_server.url, TEXT, asr_url=asr.url, repeat=2), "repeat speech")
+    assert r.status == "fail" and r.data["ok"] == 0 and "WAV" in r.detail

@@ -32,7 +32,7 @@ is a separator; an apostrophe at the start or end of a word is dropped; the word
 and a deletion cost one each) and the distance is divided by the number of words in the expected text. A reference with no words is refused.
 
   repeat                with --repeat N (2 to 200), the first clip, or the first voice's whole-file request, is sent N more times. Each answer is judged by
-                        the rule above (word error for a clip, the WAV rules for speech). The check records each request's seconds and its start offset
+                        the rule above (word error for a clip, the WAV rules for speech and, with --asr-url, word error through that server). The check records each request's seconds and its start offset
                         from the first request of the series, the median and the largest time. A request is a stall when it took over twice the median
                         and more than STALL_MARGIN_SECONDS over it; stalls are recorded and do not fail the check. With --max-seconds S any request over
                         S seconds fails it. This came from the Voxtral load run, where 7 of 50 requests took about 7 s longer for an unknown cause.
@@ -527,6 +527,10 @@ def check_text_to_speech(base_url, text, *, voices=(), stream=False, asr_url=Non
             if status != 200:
                 return False, f"POST /v1/audio/speech answered {status}", took
             good, why, _ = _judge_wav(data, headers.get("content-type", ""), text, sample_rate)
+            if good and asr is not None:
+                # The words of each repeated WAV are scored like the first one. The transcription time is not part of `took`.
+                heard = _transcribe_speech(asr, data, text, "series", max_wer, timeout)
+                good, why = heard.status == "pass", heard.detail
             return good, why, took
         results.append(_series("repeat speech" if voice is None else f"repeat speech {voice}", one, repeat, max_seconds))
     results.append(_expect_4xx("bad voice", "POST /v1/audio/speech with a voice the server cannot have",
