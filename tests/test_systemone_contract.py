@@ -47,6 +47,7 @@ def test_a_good_request_is_accepted_and_asks_for_no_thinking():
     (lambda d: d["questions"]["team"].update(criteria={}), "criteria"),
     (lambda d: d["questions"]["team"].update(criteria={"x" * 65: "d"}), "longer"),
     (lambda d: d["questions"]["tone"].update(criteria=["l"] * 11), "levels"),
+    (lambda d: d["questions"]["team"].update(criteria={f"l{i}": "d" for i in range(c.MAX_CHOICE_LABELS + 1)}), "1 to 255 labels"),
     (lambda d: d["questions"]["urgent"].update(criteria={"maybe": "x"}), "true and false"),
     (lambda d: d["questions"]["urgent"].pop("instructions"), "instructions or criteria"),
     (lambda d: d["questions"]["team"].update(instructions="x" * (c.MAX_TEXT_CHARS + 1)), "longer"),

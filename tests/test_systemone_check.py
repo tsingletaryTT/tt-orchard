@@ -101,6 +101,8 @@ class Fake:
             if q["type"] == "choice":
                 out[name]["choice"] = labels[max(range(n), key=p.__getitem__)] if not cfg.get("bad_choice") else labels[-1]
             mass = cfg.get("mass", 0.9)
+            if cfg.get("mass_jitter"):                             # only the label mass moves between calls
+                mass = 0.5 + 0.001 * self.calls
             diags[name] = {"label_mass": mass, "confidence": 0.8, "argmax_is_label": True}
             if cfg.get("logprobs") is not None:
                 diags[name]["logprobs"] = {k: math.log(v) + math.log(mass) + cfg["logprobs"] for k, v in zip(labels, p)}
@@ -365,3 +367,12 @@ def test_the_subcommand_is_registered():
     import subprocess, sys
     p = subprocess.run([sys.executable, "-m", "orchard.cli", "systemone-check", "--help"], capture_output=True, text=True)
     assert p.returncode == 0 and "--expect-501" in p.stdout
+
+
+def test_expect_501_does_not_excuse_other_errors(fake):
+    for st in (400, 500):
+        assert failed(sc.check(fake(status=st).url, expect_501=True)) == ["request"]
+
+
+def test_a_label_mass_that_moves_between_calls_fails_repeat(fake):
+    assert failed(sc.check(fake(mass_jitter=True).url)) == ["repeat"]
