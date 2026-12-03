@@ -129,9 +129,9 @@ def load_reference(path: str) -> dict:
         if not qs:
             raise SpeechCheckError(f"--reference: case {case[:40]!r} must hold at least one question")
         for q, lps in qs.items():
-            if (not isinstance(lps, dict) or not 2 <= len(lps) <= contract.MAX_CHOICE_LABELS
+            if (not isinstance(lps, dict) or not 1 <= len(lps) <= contract.MAX_CHOICE_LABELS
                     or not all(isinstance(k, str) and contract._number(v) and v <= 1e-6 for k, v in lps.items())):
-                raise SpeechCheckError(f"--reference: {case[:40]!r}/{q[:40]!r} must be 2 or more labels with a finite logprob of at most 0")
+                raise SpeechCheckError(f"--reference: {case[:40]!r}/{q[:40]!r} must be 1 or more labels with a finite logprob of at most 0")
     return doc["cases"]
 
 
@@ -192,10 +192,13 @@ def compare_to_reference(view: dict, ref: dict, max_prob_diff: float, max_mass_d
         rp, rm = reference_probabilities(lps)
         diff = max(abs(rp[k] - probs[k]) for k in rp)
         mdiff = abs(rm - got["label_mass"])
-        same_top = max(rp, key=rp.get) == max(probs, key=probs.get)
+        # tied top labels (within the contract's tie tolerance) must not make the verdict depend on JSON key order: the tops need one label in common
+        top_ref = {k for k, v in rp.items() if v >= max(rp.values()) - contract.TIE_TOLERANCE}
+        top_srv = {k for k, v in probs.items() if v >= max(probs.values()) - contract.TIE_TOLERANCE}
+        same_top = bool(top_ref & top_srv)
         numbers[q] = {"max_prob_diff": diff, "mass_diff": mdiff, "top_agrees": same_top, "server_mass": got["label_mass"], "reference_mass": rm}
         if not same_top:
-            problems.append(f"{q}: the top label differs (server {max(probs, key=probs.get)!r}, reference {max(rp, key=rp.get)!r})")
+            problems.append(f"{q}: the top label differs (server {sorted(top_srv)}, reference {sorted(top_ref)})")
         if diff > max_prob_diff:
             problems.append(f"{q}: a label probability differs by {diff:.3f}, limit {max_prob_diff:g}")
         if mdiff > max_mass_diff:

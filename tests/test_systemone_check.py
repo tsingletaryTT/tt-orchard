@@ -313,12 +313,14 @@ def test_reference_file_is_validated(tmp_path):
     p = tmp_path / "r.json"
     for bad in ({"schema": 2, "source": "s", "cases": {}}, {"schema": 1, "cases": {}},
                 {"schema": 1, "source": "s", "cases": {"c": {"q": {"a": 0.5, "b": -1.0}}}},
-                {"schema": 1, "source": "s", "cases": {"c": {"q": {"a": -1.0}}}}):
+                {"schema": 1, "source": "s", "cases": {"c": {"q": {}}}}):
         p.write_text(json.dumps(bad))
         with pytest.raises(sc.SpeechCheckError):
             sc.load_reference(str(p))
     p.write_text(json.dumps({"schema": 1, "source": "s", "cases": {"c": {"q": {"a": -1.0, "b": -2.0}}}}))
     assert sc.load_reference(str(p)) == {"c": {"q": {"a": -1.0, "b": -2.0}}}
+    p.write_text(json.dumps({"schema": 1, "source": "s", "cases": {"c": {"q": {"only": -0.5}}}}))     # a one-label choice or one-level score is a valid question
+    assert sc.load_reference(str(p)) == {"c": {"q": {"only": -0.5}}}
 
 
 @pytest.mark.parametrize("url", ["http://127.0.0.1:8000", "http://127.0.0.1:8101", "http://127.0.0.1", "http://example.com:9000", "https://127.0.0.1:9000"])
@@ -419,3 +421,23 @@ def test_a_reference_schema_of_true_is_refused(tmp_path):
     p.write_text('{"schema": true, "source": "s", "cases": {"c": {"q": {"a": -1.0, "b": -2.0}}}}')
     with pytest.raises(sc.SpeechCheckError):
         sc.load_reference(str(p))
+
+
+def test_a_one_label_reference_compares(fake):
+    assert contract.validate_request({"model": "m", "state": "s", "questions": {"q": {"type": "choice", "instructions": "x", "criteria": {"only": ""}}}})
+    probs, mass = sc.reference_probabilities({"only": math.log(0.6)})
+    assert probs == {"only": 1.0} and mass == pytest.approx(0.6)
+
+
+def test_tied_top_labels_compare_the_same_in_either_key_order():
+    view = {"q": {"probabilities": {"billing": 0.5, "shipping": 0.5}, "label_mass": 0.9}}
+    for order in (("billing", "shipping"), ("shipping", "billing")):
+        ref = {"q": {k: math.log(0.45) for k in order}}
+        problems, numbers = sc.compare_to_reference(view, ref, 0.3, 0.3)
+        assert problems == [] and numbers["q"]["top_agrees"] is True
+    # a real disagreement still fails
+    view2 = {"q": {"probabilities": {"billing": 0.9, "shipping": 0.1}, "label_mass": 0.9}}
+    problems, _ = sc.compare_to_reference(view2, {"q": {"billing": math.log(0.1), "shipping": math.log(0.8)}}, 0.99, 0.99)
+    assert any("top label differs" in p for p in problems)
+    problems, _ = sc.compare_to_reference(view2, {"q": {"billing": math.log(0.45), "shipping": math.log(0.45)}}, 0.9, 0.9)
+    assert problems == []                     # the server's single top label is one of the reference's tied labels

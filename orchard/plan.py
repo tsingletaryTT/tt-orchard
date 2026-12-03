@@ -258,8 +258,10 @@ def recommend(table: list[dict]) -> dict | None:
 def systemone_support(snapshot: Path) -> dict:
     """Whether vLLM's /v1/systemone can serve the checkpoint, from the `architectures` of its config.json (at most 1 MiB). The verdict is `served`,
     `http-501` or `unknown` (no readable config or no architecture). The table is orchard/systemone_contract.SUPPORTED_ARCHITECTURES."""
+    # In a Hugging Face cache snapshot config.json is a link into blobs/: resolve it inside the same roots the inventory uses, then read the target.
+    target = safeio.resolved_inside(Path(snapshot) / "config.json", snapshot)
     try:
-        cfg = safeio.read_json(Path(snapshot) / "config.json", max_bytes=1 << 20, expect=dict)
+        cfg = safeio.read_json(target, max_bytes=1 << 20, expect=dict) if target else {}
     except (safeio.SafeReadError, OSError):
         cfg = {}
     archs = cfg.get("architectures")

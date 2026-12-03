@@ -216,3 +216,22 @@ def test_plan_systemone_is_unknown_without_a_readable_config(tmp_path):
     assert plan.plan(d, 2)["systemone"]["verdict"] == "unknown"
     (d / "config.json").write_text("{not json")
     assert plan.plan(d, 2)["systemone"]["verdict"] == "unknown"
+
+
+def test_plan_reads_a_config_that_is_a_link_into_the_cache_blobs(tmp_path):
+    model = tmp_path / "models--org--m"
+    snap_dir = model / "snapshots" / "rev"
+    (model / "blobs").mkdir(parents=True)
+    snap_dir.mkdir(parents=True)
+    write_st(snap_dir / "model-00001.safetensors", MOE)
+    (model / "blobs" / "abc").write_text(json.dumps({"architectures": ["Qwen3_5ForCausalLM"]}))
+    (snap_dir / "config.json").symlink_to("../../blobs/abc")
+    assert plan.plan(snap_dir, 2)["systemone"]["verdict"] == "served"
+
+
+def test_plan_does_not_follow_a_config_link_that_leaves_the_snapshot(tmp_path):
+    d = snap(tmp_path)
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"architectures": ["Qwen3_5ForCausalLM"]}))
+    (d / "config.json").symlink_to(outside)
+    assert plan.plan(d, 2)["systemone"]["verdict"] == "unknown"

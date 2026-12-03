@@ -65,6 +65,11 @@ MUTATIONS = {
     "check-reference-schema-type": (C, 'if type(doc.get("schema")) is not int or doc["schema"] != 1 or', 'if doc.get("schema") != 1 or', UC),
     "answer-no-arithmetic-out-of-range": (K, "            continue                                        # no arithmetic on an out-of-range", "            pass                                        # no arithmetic on an out-of-range", UK),
     "answer-choice-is-text": (K, "            if not isinstance(choice, str) or choice not in probs:", "            if choice not in probs:", UK),
+    "plan-config-link-resolved": (P, "    target = safeio.resolved_inside(Path(snapshot) / \"config.json\", snapshot)", "    target = str(Path(snapshot) / \"config.json\")", UP),
+    "plan-config-link-stays-inside": (P, "    target = safeio.resolved_inside(Path(snapshot) / \"config.json\", snapshot)", "    target = safeio.resolved(Path(snapshot) / \"config.json\")", UP),
+    "check-reference-one-label": (C, "or not 1 <= len(lps) <= contract.MAX_CHOICE_LABELS", "or not 2 <= len(lps) <= contract.MAX_CHOICE_LABELS", UC),
+    "check-reference-empty-labels": (C, "or not 1 <= len(lps) <= contract.MAX_CHOICE_LABELS", "or not 0 <= len(lps) <= contract.MAX_CHOICE_LABELS", UC),
+    "check-reference-ties": (C, "        same_top = bool(top_ref & top_srv)", "        same_top = max(rp, key=rp.get) == max(probs, key=probs.get)", UC),
     "check-option-bounds": (C, "        if not contract._number(val) or val < 0:", "        if False:", UC),
     "plan-systemone-verdict": (P, "    verdict, arch = systemone_contract.architectures_support(archs)", "    verdict, arch = 'served', None", UP),
 }
