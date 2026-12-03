@@ -70,6 +70,12 @@ MUTATIONS = {
     "check-reference-one-label": (C, "or not 1 <= len(lps) <= contract.MAX_CHOICE_LABELS", "or not 2 <= len(lps) <= contract.MAX_CHOICE_LABELS", UC),
     "check-reference-empty-labels": (C, "or not 1 <= len(lps) <= contract.MAX_CHOICE_LABELS", "or not 0 <= len(lps) <= contract.MAX_CHOICE_LABELS", UC),
     "check-reference-ties": (C, "        same_top = bool(top_ref & top_srv)", "        same_top = max(rp, key=rp.get) == max(probs, key=probs.get)", UC),
+    "check-label-tokens-pooled": (C, 'contract.label_token_problems(list(q["criteria"]), encode)', 'contract.label_token_problems(sorted({k for c2 in cases for q2 in c2.questions.values() if q2["type"] == "choice" for k in q2["criteria"]}), encode)', UC),
+    "check-not-checked-reference-from-option": (C, '    if not any(n.startswith("reference") for n in ran):', '    if not reference_given:', UC),
+    "check-not-checked-tokenizer-from-option": (C, '    if "label tokens" not in ran:', '    if not tokenizer_given:', UC),
+    "check-not-checked-repeat": (C, '    if "repeat" not in ran:', '    if False:', UC),
+    "check-not-checked-state": (C, '    if "state matters" not in ran:', '    if False:', UC),
+    "check-not-checked-expected-501-reason": (C, 'if expected_501 else f"the run ended early at', 'if False else f"the run ended early at', UC),
     "check-option-bounds": (C, "        if not contract._number(val) or val < 0:", "        if False:", UC),
     "plan-systemone-verdict": (P, "    verdict, arch = systemone_contract.architectures_support(archs)", "    verdict, arch = 'served', None", UP),
 }

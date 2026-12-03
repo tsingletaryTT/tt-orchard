@@ -321,20 +321,35 @@ def check(url: str, *, model: str | None = None, cases: list[Case] | None = None
             results.append(Result("reference", "fail", "the reference file holds none of the cases that ran"))
 
     if encode is not None:
-        labels = sorted({k for c in cases for q in c.questions.values() if q["type"] == "choice" for k in q["criteria"]})
-        problems = contract.label_token_problems(labels, encode)
-        results.append(Result("label tokens", "fail" if problems else "pass", "; ".join(problems[:6]) if problems else f"{len(labels)} labels are single tokens", {"labels": labels}))
+        # Uniqueness of token ids is a property of one question's label set: labels of different questions are never compared with each other.
+        problems, checked = [], 0
+        for c in cases:
+            for qname, q in c.questions.items():
+                if q["type"] != "choice":
+                    continue
+                checked += 1
+                problems += [f"{c.name}/{qname}: {p}" for p in contract.label_token_problems(list(q["criteria"]), encode)]
+        results.append(Result("label tokens", "fail" if problems else "pass", "; ".join(problems[:6]) if problems else f"{checked} choice questions have single-token, distinct labels", {"questions": checked}))
     return results
 
 
-def not_checked(*, reference: bool, tokenizer: bool, reports_logprobs: bool) -> list[str]:
+def not_checked(results: list[Result], *, reference_given: bool, tokenizer_given: bool, custom_cases: bool, repeats: int) -> list[str]:
+    """What the run did not check, worked out from the results that were recorded and the options, with the reason for each omission."""
+    ran = {r.name for r in results}
+    stop = next((r for r in results if r.status == "fail"), None)
+    expected_501 = any(r.name == "architecture" and r.status == "pass" for r in results)
+    ended = ("the run ended early: HTTP 501 was expected" if expected_501 else f"the run ended early at `{stop.name}`" if stop is not None else "the run ended early")
     lines = ["concurrency and decision requests mixed with completions", "cold prefill against prefix-cached prefill (PR 360 saw 1.06 nat on one 382-token prompt)",
              "images and assets", "speed", "the prompt the server renders from a question, so no reference can be proved to share it"]
-    if not reference:
-        lines.insert(0, "agreement with a CPU reference: no --reference was given")
-    if not tokenizer:
-        lines.insert(0, "label tokenization: no --tokenizer was given")
-    if not reports_logprobs:
+    if not any(n.startswith("reference") for n in ran):
+        lines.insert(0, f"agreement with a CPU reference: {'--reference was given but ' + ended if reference_given else 'no --reference was given'}")
+    if "label tokens" not in ran:
+        lines.insert(0, f"label tokenization: {'--tokenizer was given but ' + ended if tokenizer_given else 'no --tokenizer was given'}")
+    if "repeat" not in ran:
+        lines.append("repeatability: " + ("--repeats 0 was given" if repeats == 0 else ended))
+    if "state matters" not in ran:
+        lines.append("dependence on the state: " + ("--cases replaced the built-in billing and shipping tickets" if custom_cases else ended))
+    if not any(r.data.get("reports_logprobs") for r in results):
         lines.append("logprob consistency: the server's answer carries no logprobs, so log(p) + log(label_mass) was not compared with anything")
     return lines
 
@@ -385,8 +400,7 @@ def run(args, out=None) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     passed = all(r.status == "pass" for r in results)
-    reports = any(r.data.get("reports_logprobs") for r in results)
-    skipped = not_checked(reference=reference is not None, tokenizer=encode is not None, reports_logprobs=reports)
+    skipped = not_checked(results, reference_given=reference is not None, tokenizer_given=encode is not None, custom_cases=cases is not None, repeats=args.repeats)
     if args.json:
         print(json.dumps({"url": args.url, "passed": passed, "checks": [r.as_dict() for r in results], "not_checked": skipped,
                           "rule": {"min_mass": args.min_mass, "repeat_tol": args.repeat_tol, "max_prob_diff": args.max_prob_diff, "max_mass_diff": args.max_mass_diff,

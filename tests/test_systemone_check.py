@@ -441,3 +441,59 @@ def test_tied_top_labels_compare_the_same_in_either_key_order():
     assert any("top label differs" in p for p in problems)
     problems, _ = sc.compare_to_reference(view2, {"q": {"billing": math.log(0.45), "shipping": math.log(0.45)}}, 0.9, 0.9)
     assert problems == []                     # the server's single top label is one of the reference's tied labels
+
+
+# ---- Copilot review of PR 908, round 3 --------------------------------------------------------------------------------------
+
+def test_token_ids_are_unique_within_a_question_and_not_across_questions(fake, tmp_path):
+    """yes/no and YES/NO map to the same ids under a case-normalising tokenizer; they are two questions, so that is fine."""
+    cases = [sc.Case("c", "s", {"a": {"type": "choice", "instructions": "x", "criteria": {"yes": "", "no": ""}},
+                                "b": {"type": "choice", "instructions": "y", "criteria": {"YES": "", "NO": ""}}})]
+    enc = lambda t: [{"yes": 1, "no": 2}[t.strip().lower()]]
+    r = by_name(sc.check(fake().url, cases=cases, encode=enc, repeats=0))["label tokens"]
+    assert r.status == "pass", r.detail
+    # within one question the same collision is still a failure
+    bad = [sc.Case("c", "s", {"a": {"type": "choice", "instructions": "x", "criteria": {"yes": "", "YES": ""}}})]
+    r = by_name(sc.check(fake().url, cases=bad, encode=enc, repeats=0))["label tokens"]
+    assert r.status == "fail" and "share token id" in r.detail and "c/a" in r.detail
+
+
+def run_text(argv):
+    out = io.StringIO()
+    code = sc.run(sc.parser().parse_args(argv), out)
+    return code, out.getvalue()
+
+
+def test_an_expected_501_still_lists_reference_and_tokenizer_as_not_checked(fake, tmp_path):
+    ref = tmp_path / "r.json"
+    ref.write_text(json.dumps({"schema": 1, "source": "s", "cases": {"ticket-billing": {"team": {"a": -1.0, "b": -2.0}}}}))
+    code, text = run_text([fake(status=501).url, "--expect-501", "--reference", str(ref), "--json"])
+    doc = json.loads(text)
+    lines = " | ".join(doc["not_checked"])
+    assert code == 0 and "--reference was given but the run ended early: HTTP 501 was expected" in lines
+    assert "dependence on the state: the run ended early" in lines and "repeatability: the run ended early" in lines
+
+
+def test_a_run_that_stopped_names_the_failing_check(fake):
+    code, text = run_text([fake(status=400, body=b'{"detail": "No logprobs available"}').url, "--json"])
+    assert code == 1 and "ended early at `label logprobs`" in " | ".join(json.loads(text)["not_checked"])
+
+
+def test_custom_cases_and_zero_repeats_are_disclosed(fake, tmp_path):
+    cf = tmp_path / "c.json"
+    cf.write_text(json.dumps({"cases": [{"name": "a", "state": "s", "questions": {"q": {"type": "noul", "instructions": "x"}}}]}))
+    code, text = run_text([fake().url, "--cases", str(cf), "--repeats", "0", "--json"])
+    lines = " | ".join(json.loads(text)["not_checked"])
+    assert "--cases replaced the built-in billing and shipping tickets" in lines and "--repeats 0 was given" in lines
+
+
+def test_a_full_default_run_discloses_neither(fake):
+    code, text = run_text([fake().url, "--json"])
+    lines = " | ".join(json.loads(text)["not_checked"])
+    assert code == 0 and "repeatability" not in lines and "dependence on the state" not in lines
+
+
+def test_tokenizer_and_reference_that_ran_leave_the_not_checked_list(fake):
+    results = sc.check(fake().url, encode=lambda t: [abs(hash(t.strip())) % 1000 + 5], repeats=0)
+    lines = " | ".join(sc.not_checked(results, reference_given=False, tokenizer_given=True, custom_cases=False, repeats=0))
+    assert "label tokenization" not in lines and "--repeats 0 was given" in lines
