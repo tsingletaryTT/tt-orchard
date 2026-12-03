@@ -44,6 +44,8 @@ import fnmatch
 import json
 import math
 
+from orchard import safeio
+
 QUESTION_KINDS = ("choice", "noul", "score")
 MAX_QUESTIONS = 64                 # transformers' request model caps a request at 64 questions
 MAX_CHOICE_LABELS = 255            # the cap used by the typed-decision client library
@@ -104,8 +106,8 @@ def support_note(architectures, speculative: bool | None = None) -> str:
 
 
 def _number(x) -> bool:
-    """A finite int or float. A bool is not a number here."""
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    """A finite int or float that a float can hold. A bool is not a number here, and neither is an integer too large for a float."""
+    return safeio.fits_float(x)
 
 
 def _text(x, what: str, limit: int, *, empty_ok: bool = False) -> str:
@@ -273,7 +275,7 @@ def validate_response(doc, request: dict) -> tuple[list[str], dict]:
             problems.append(f"{name}: probability labels {sorted(probs)} differ from the criteria {sorted(want)}")
         total = math.fsum(probs.values())
         if abs(total - 1.0) > SUM_TOLERANCE:
-            problems.append(f"{name}: probabilities sum to {total:.6f}, not 1 (tolerance {SUM_TOLERANCE:g})")
+            problems.append(f"{name}: probabilities sum to {total:.6f}; they must sum to 1 within {SUM_TOLERANCE:g}")
         top = max(probs.values())
         if q["type"] == "choice":
             choice = a.get("choice")
@@ -291,13 +293,13 @@ def validate_response(doc, request: dict) -> tuple[list[str], dict]:
         if not _number(mass) or not 0.0 < mass <= MASS_CEILING:
             problems.append(f"{name}: label_mass {mass!r} is not a number in (0, 1]")
         else:
-            entry["label_mass"] = float(mass)
+            entry["label_mass"] = safeio.as_float(mass)
         if "confidence" in d:
             c = d["confidence"]
             if not _number(c) or not 0.0 <= c <= MASS_CEILING:
                 problems.append(f"{name}: confidence {c!r} is not a number from 0 to 1")
             else:
-                entry["confidence"] = float(c)
+                entry["confidence"] = safeio.as_float(c)
         if "argmax_is_label" in d and not isinstance(d["argmax_is_label"], bool):
             problems.append(f"{name}: argmax_is_label is not true or false")
         if "logprobs" in d:
@@ -311,7 +313,7 @@ def _logprob_problems(name: str, lps, probs: dict, entry: dict) -> list[str]:
     """When the server reports label logprobs, each must equal log(probability) + log(label_mass), and their exponentials must add up to label_mass."""
     if not isinstance(lps, dict) or set(lps) != set(probs) or not all(_number(v) and v <= LOGPROB_TOLERANCE for v in lps.values()):
         return [f"{name}: logprobs must be one finite number at most 0 for each label"]
-    entry["logprobs"] = {k: float(v) for k, v in lps.items()}
+    entry["logprobs"] = {k: safeio.as_float(v) for k, v in lps.items()}
     mass = entry["label_mass"]
     if mass is None:
         return []
@@ -333,7 +335,7 @@ def _logprob_problems(name: str, lps, probs: dict, entry: dict) -> list[str]:
 def label_token_problems(labels, encode) -> list[str]:
     """Why a label set would give a wrong `label_mass`. `encode(text)` returns the token ids of `text` with no special tokens added.
     Each label must be one token, with and without a leading space, and no two labels may share an id. A label that is two tokens
-    never matches the one token the sampler reads, so its mass is lost."""
+    never matches the single token id the sampler reads, so its mass is lost."""
     problems: list[str] = []
     seen: dict[int, str] = {}
     for label in labels:
@@ -342,7 +344,7 @@ def label_token_problems(labels, encode) -> list[str]:
             toks = list(encode(text))
             ids[variant] = toks
             if len(toks) != 1:
-                problems.append(f"label {label!r} ({variant}) is {len(toks)} tokens, not 1")
+                problems.append(f"label {label!r} ({variant}) is {len(toks)} tokens and must be exactly 1")
         for variant, toks in ids.items():
             if len(toks) == 1:
                 if toks[0] in seen and seen[toks[0]] != label:

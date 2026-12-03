@@ -25,7 +25,7 @@ What each check rests on:
   reference CASE       with --reference, per label: the reference logprobs are turned into probabilities over the labels and compared with the server's,
                        and the reference label mass (sum of exp(logprob)) with the server's. Passes when the top label agrees on every question, no probability
                        differs by more than --max-prob-diff and no mass by more than --max-mass-diff. The defaults (0.30 and 0.30) are provisional: they sit
-                       just above the one comparison PR 360 reports (0.27 on a 0.6B model against a fp32 CPU run). Measure a 27B model first and tighten them.
+                       just above the only comparison PR 360 reports (0.27 on a 0.6B model against a fp32 CPU run). Measure a 27B model first and tighten them.
   label tokens         with --tokenizer DIR (a local tokenizer; needs `transformers`), each choice label is one token with and without a leading space.
 
 Reference file (`--reference`): {"schema": 1, "source": "how it was made", "cases": {CASE: {QUESTION: {LABEL: logprob, ...}}}}. The logprobs must be of

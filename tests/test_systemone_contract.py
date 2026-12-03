@@ -97,7 +97,7 @@ def test_a_good_answer_has_no_problems():
 
 
 @pytest.mark.parametrize("edit,fragment", [
-    (lambda d: d["answers"]["team"]["probabilities"].update(billing=0.5), "sum to"),
+    (lambda d: d["answers"]["team"]["probabilities"].update(billing=0.5), "must sum to 1"),
     (lambda d: d["answers"]["team"]["probabilities"].update(billing=1.5, shipping=-0.5), "outside 0 to 1"),
     (lambda d: d["answers"]["team"].update(choice="shipping"), "largest probability"),
     (lambda d: d["answers"]["team"].update(choice="other"), "not one of the labels"),
@@ -151,10 +151,20 @@ def test_label_tokens_must_be_single_distinct_tokens():
     probs = c.label_token_problems(["yes", "no"], vocab.__getitem__)
     assert probs == []
     probs = c.label_token_problems(["yes", "maybe"], vocab.__getitem__)
-    assert probs == ["label 'maybe' (bare) is 2 tokens, not 1"] or "2 tokens" in probs[0]
+    assert len(probs) == 1 and "'maybe' (bare) is 2 tokens" in probs[0]
     assert any("share token id 3" in p for p in c.label_token_problems(["no", "dup"], vocab.__getitem__))
 
 
 def test_state_size_is_counted_in_bytes_not_characters():
     with pytest.raises(c.ContractError, match="state is larger"):
         c.validate_request({"model": "m", "state": "é" * 40000, "questions": {"u": Q["urgent"]}})
+
+
+def test_an_integer_too_large_for_a_float_is_a_problem_and_not_a_crash():
+    d = answer()
+    d["answers"]["team"]["probabilities"]["billing"] = 10 ** 400
+    problems, _ = c.validate_response(d, request())
+    assert any("not a finite number" in p for p in problems)
+    d = answer()
+    d["diagnostics"]["team"]["label_mass"] = 10 ** 400
+    assert any("label_mass" in p for p in c.validate_response(d, request())[0])
