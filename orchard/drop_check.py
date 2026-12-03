@@ -232,13 +232,16 @@ def _parse_json(raw, name: str, reasons: list):
 
 def _moe_layers(tc: dict, n_layers: int | None, reasons: list, moe_type: bool = False) -> list[int]:
     """Layers with a routed-expert block, by the dense rule of qwen4_dense.py (Intel's vLLM patch). A `qwen4_moe` type has the block
-    in every layer and its config class defaults num_experts to 512, so a config.json without the key still counts as mixture-of-experts."""
+    in every layer whatever `decoder_sparse_step` or `mlp_only_layers` say (its classes do not read them), and its config class defaults
+    num_experts to 512, so a config.json without the key still counts as mixture-of-experts."""
     experts = tc.get("num_experts", 1 if moe_type else 0)
     if experts in (None, 0):
         return []
     if isinstance(experts, bool) or not isinstance(experts, int) or experts < 0:
         reasons.append(f"num_experts is {_show(experts)}; it must be a whole number")
         return []
+    if moe_type:
+        return list(range(n_layers or 0))     # no decoder_sparse_step or mlp_only_layers in qwen4_moe: a sparse block in every layer (PR 905 review)
     step = tc.get("decoder_sparse_step", 1)
     dense = tc.get("mlp_only_layers", []) or []
     if isinstance(step, bool) or not isinstance(step, int) or step < 1 or not isinstance(dense, list):
