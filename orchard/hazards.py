@@ -149,10 +149,13 @@ HAZARD_TABLE: tuple[TableEntry, ...] = tuple([
                "the model has no routed experts and the nearest bundle does, so the bundle's router, expert and shared-expert paths are not the model's MLP", _NEAREST,
                "run one decoder layer's dense MLP (gate, up, down and the activation) at the model's width against the CPU result before the full model"),
     TableEntry("dense_qwen4_not_flash_next_shape", "a Qwen4-family model with routed experts (Qwen3.8-Flash-Next has them in every layer)",
-               "a qwen4_exp config with no routed experts is a dense variant. transformers 5.19.0 builds a mixture-of-experts block in every layer of qwen4_exp, so "
-               "there is no upstream dense reference, and the Flash-Next ports have no dense MLP path. PROVISIONAL: no dense Qwen4 config or weights exist yet",
-               "transformers qwen4_exp (5.19.0) requires num_experts > 0; the dense reading comes from public reports (TensorFold issue 1244, llama.cpp issue 31072)",
-               "build the CPU reference with orchard/skills/reference-gate-templates/qwen4_dense.py, then run one dense layer with its hyper-connections against it"),
+               "a Qwen4-family config with no routed experts is a dense variant, and the Flash-Next ports have no dense MLP path. transformers 5.19.0 builds a "
+               "mixture-of-experts block in every layer of qwen4_exp, so a dense qwen4_exp checkpoint needs the shim. The native dense class `qwen4` (PR 51678) "
+               "is in transformers main (5.26.0.dev0) and in no release. PROVISIONAL: no dense Qwen4 config or weights are public yet",
+               "transformers qwen4_exp (5.19.0) requires num_experts > 0; transformers main has `qwen4` (dense, intermediate_size 12288 by default) from PR 51678; "
+               "the dense reading of the release comes from public reports (TensorFold issue 1244, llama.cpp issue 31072)",
+               "for qwen4 or qwen4_text, build the CPU reference with a transformers from main (scripts/reference_venv.py with a git spec); for qwen4_exp, use "
+               "orchard/skills/reference-gate-templates/qwen4_dense.py. Then run one dense layer with its hyper-connections against it"),
     TableEntry("hyper_connection_width_not_divisible_by_dies", "hc_count x hidden_size divisible by the die count (checked at 2, 4 and the scan's dies)",
                "the residual stream is hc_count copies of the hidden state; a width that does not split evenly over the dies leaves an uneven shard", _SUPPLIED,
                "run the gated residual (norm, down projection, up projection, gate) on a tensor of the full width sharded over the dies and compare with the CPU result"),

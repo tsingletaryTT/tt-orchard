@@ -9,10 +9,19 @@ and 2 checks see the result, and the runbook for the pilot run that uses it.
 
 Run it with the reference interpreter (torch and transformers 5.19.0, CPU only; ORCHARD_REFERENCE_PYTHON):
 
-    python3 make_checkpoint.py --out <dir outside the repository> [--variant dense|moe|mixed] [--seed 1234] [--layers 4]
+    python3 make_checkpoint.py --out <dir outside the repository> [--family qwen4_exp|qwen4|qwen4_moe] [--variant dense|moe|mixed]
+                               [--indexer-budget B] [--long-prompt N] [--no-ple] [--seed 1234] [--layers 4]
                                [--width tiny|27b] [--set KEY=VALUE ...] [--max-gb 12]
                                [--no-tokenizer] [--no-reference] [--weight-scale 1.0] [--n-new 32]
     python3 make_checkpoint.py --reference-only <existing snapshot dir>
+
+Families (2026-12-03). `--family qwen4_exp` (the default) writes what this script always wrote, for transformers 5.19.0. `--family qwen4`
+(dense) and `--family qwen4_moe` write flat `qwen4_text` / `qwen4_moe_text` configs for the classes of transformers PR 51678, with the
+layer type `indexed_attention`; they need an interpreter with a build of main from 2026-12-03 or later (`scripts/reference_venv.py` with a
+git spec). qwen4 has no per-layer embedding and no seed key; qwen4_moe has experts in every layer and the per-layer embedding on layer
+index 1 (`--no-ple` drops it). Neither takes `--width 27b` (a different shape from the PR defaults). `--indexer-budget B` sets the
+budget (default 16, ratio 4). `--long-prompt N` adds a fourth prompt of N ids, N above 2 x the budget, and the reference is refused
+unless lifting the budget (every block kept) changes that prompt's logits, so the indexer is exercised (issue 638).
 
 Widths. `--width tiny` (the default) is the 64-wide model every earlier run used; its output is byte-identical to what this script wrote
 before `--width` existed (except that the manifest gained keys). `--width 27b` keeps four layers and random weights and takes the widths of
@@ -82,6 +91,17 @@ REPO = HERE.parent.parent
 TEMPLATES = REPO / "orchard" / "skills" / "reference-gate-templates"
 
 VARIANTS = ("dense", "moe", "mixed")
+# The transformers family a checkpoint is written for. `qwen4_exp` is the 5.19.0 class (every layer builds a mixture-of-experts block,
+# so a dense layer needs the shim). `qwen4` (dense, no experts) and `qwen4_moe` are the classes that transformers PR 51678 added
+# (merged 2026-12-03, in main as 5.26.0.dev0 and in no release yet). They use the layer type `indexed_attention`.
+FAMILIES = ("qwen4_exp", "qwen4", "qwen4_moe")
+FAMILY_VARIANTS = {"qwen4_exp": VARIANTS, "qwen4": ("dense",), "qwen4_moe": ("moe",)}
+FAMILY_CLASS = {"qwen4_exp": "Qwen4ExpForCausalLM", "qwen4": "Qwen4ForCausalLM", "qwen4_moe": "Qwen4MoeForCausalLM"}
+FAMILY_TEXT_TYPE = {"qwen4_exp": "qwen4_exp_text", "qwen4": "qwen4_text", "qwen4_moe": "qwen4_moe_text"}
+INDEXER_HEADS = {"qwen4": 16, "qwen4_moe": 4}      # the PR's defaults: 16 indexer heads dense, 4 MoE (the tiny qwen4_exp keeps 4)
+PLE_KEYS = ("ple_layer_ids", "ple_embed_dim", "ple_conv_kernel_size", "ngram_size", "ngram_vocab_size_base", "heads_per_ngram",
+            "split_ngram_parts")
+LONG_PROMPT_FACTOR = 2                              # a long prompt must be longer than this many indexer budgets
 REFERENCE_FILES = ("prompt-ids.json", "generated-ids.json", "reference-ids.json", "load-report.json")
 N_NEW = 32                                  # generated tokens per prompt, as stage 1 decodes
 TOP_K = 5
@@ -217,13 +237,22 @@ def parse_overrides(items) -> dict:
     return out
 
 
-def build_config(variant: str, layers: int = 4, width: str = "tiny", overrides: dict | None = None) -> dict:
+def build_config(variant: str, layers: int = 4, width: str = "tiny", overrides: dict | None = None, *, family: str = "qwen4_exp",
+                 indexer_budget: int | None = None, ple: bool = True) -> dict:
     """The raw config dict for a variant. A dense config carries no expert key and no schedule key at all: transformers fills a
     missing `num_experts` with 512, and the dense shim (qwen4_dense.py) reads the raw config to decide each layer.
     `width` picks a preset (WIDTHS); `overrides` change single width keys after it. A scaled config (a preset other than `tiny`, or any
     override) must tile on 2 and 4 dies (check_widths). The default is returned exactly as before the presets existed."""
+    if family not in FAMILIES:
+        raise ValueError(f"unknown family {family!r}; choose one of {', '.join(FAMILIES)}")
     if variant not in VARIANTS:
         raise ValueError(f"unknown variant {variant!r}; choose one of {', '.join(VARIANTS)}")
+    if variant not in FAMILY_VARIANTS[family]:
+        raise ValueError(f"family {family} has no {variant!r} variant (it has: {', '.join(FAMILY_VARIANTS[family])}); transformers "
+                         "PR 51678 has no `mlp_only_layers`, so a qwen4_moe model has experts in every layer and a qwen4 model has none")
+    if family != "qwen4_exp" and width != "tiny":
+        raise ValueError(f"--width {width} is the Qwen3.8-27B-shaped reading for qwen4_exp; the PR 51678 defaults are a different shape "
+                         "(hidden 2048) and no preset for them exists yet")
     if not isinstance(layers, int) or isinstance(layers, bool) or layers < 4 or layers % 4:
         raise ValueError(f"layers must be a positive multiple of 4 (the 3:1 schedule); got {layers!r}")
     if width not in WIDTHS:
@@ -231,6 +260,26 @@ def build_config(variant: str, layers: int = 4, width: str = "tiny", overrides: 
     cfg = copy.deepcopy(BASE)
     cfg["num_hidden_layers"] = layers
     cfg["layer_types"] = (["linear_attention"] * 3 + ["full_attention"]) * (layers // 4)
+    if family != "qwen4_exp":
+        # The PR's own layer type name (its config renames the alias `full_attention` to it). Its config has no `full_attention_interval`
+        # once layer_types is given, and the exp-only `mlp_only_layers` does not exist.
+        cfg["layer_types"] = [("indexed_attention" if t == "full_attention" else t) for t in cfg["layer_types"]]
+        cfg.pop("full_attention_interval")
+        cfg["model_type"], cfg["architectures"] = FAMILY_TEXT_TYPE[family], [FAMILY_CLASS[family]]
+        cfg["indexer_n_heads"] = INDEXER_HEADS[family]
+        if family == "qwen4":
+            for key in PLE_KEYS:
+                cfg.pop(key)
+        elif not ple:
+            cfg["ple_layer_ids"] = []
+    elif not ple:
+        cfg["ple_layer_ids"] = []
+    if indexer_budget is not None:
+        ratio = cfg["indexer_compress_ratio"]
+        if not whole_number(indexer_budget) or indexer_budget % ratio or indexer_budget > cfg["max_position_embeddings"]:
+            raise ValueError(f"--indexer-budget must be a positive whole number divisible by the compress ratio {ratio} and at most "
+                             f"max_position_embeddings ({cfg['max_position_embeddings']}); got {indexer_budget!r}")
+        cfg["indexer_budget"] = indexer_budget
     if variant == "dense":
         cfg.update(DENSE_FFN)
     elif variant == "moe":
@@ -280,10 +329,23 @@ def free_bytes(path: Path) -> int:
         raise ValueError(f"cannot read the free space of {probe}: {exc}") from exc
 
 
-def make_prompts(seed: int) -> list[list[int]]:
-    """Seeded id lists inside the byte-token range, so they decode with the tokenizer and avoid the special ids."""
+def make_prompts(seed: int, long_prompt: int | None = None) -> list[list[int]]:
+    """Seeded id lists inside the byte-token range, so they decode with the tokenizer and avoid the special ids. With `long_prompt` a
+    fourth list of that length is added after the three standard ones, which are unchanged (same rng draw order)."""
     rng = random.Random(f"tiny-qwen4-prompts-{seed}")
-    return [[rng.randrange(FIRST_BYTE_ID, FIRST_BYTE_ID + 256) for _ in range(n)] for n in PROMPT_LENGTHS]
+    lengths = PROMPT_LENGTHS + ((long_prompt,) if long_prompt else ())
+    return [[rng.randrange(FIRST_BYTE_ID, FIRST_BYTE_ID + 256) for _ in range(n)] for n in lengths]
+
+
+def check_long_prompt(cfg: dict, long_prompt) -> None:
+    """ValueError unless the long prompt is longer than LONG_PROMPT_FACTOR indexer budgets. A shorter one may fit inside the budget,
+    where the indexer keeps every block and cannot change the output (issue 638)."""
+    if long_prompt is None:
+        return
+    need = LONG_PROMPT_FACTOR * cfg["indexer_budget"]
+    if not whole_number(long_prompt) or long_prompt <= need or long_prompt + N_NEW > cfg["max_position_embeddings"]:
+        raise ValueError(f"--long-prompt must be a whole number above {LONG_PROMPT_FACTOR} x the indexer budget ({need}) and, with "
+                         f"{N_NEW} generated tokens, within max_position_embeddings ({cfg['max_position_embeddings']}); got {long_prompt!r}")
 
 
 def check_output_dir(out: Path) -> Path:
@@ -327,7 +389,7 @@ def import_stack():
         import safetensors  # noqa: F401
     except ImportError as exc:
         sys.exit(refuse(f"{exc.name} is not importable by {sys.executable}; run this with the reference interpreter "
-                        "(ORCHARD_REFERENCE_PYTHON: torch, transformers 5.19.0, safetensors)", 4))
+                        "(ORCHARD_REFERENCE_PYTHON: torch, transformers 5.19.0 for qwen4_exp or main from 2026-12-03 for qwen4 and qwen4_moe, safetensors)", 4))
     return torch, transformers
 
 
@@ -340,17 +402,38 @@ def load_module(name: str, path: Path):
 
 # ---- the weights ----------------------------------------------------------------------------------------------------
 
+def family_of(cfg: dict) -> str:
+    """The family a built or read config belongs to, from its model_type."""
+    for fam, text_type in FAMILY_TEXT_TYPE.items():
+        if cfg.get("model_type") == text_type:
+            return fam
+    raise ValueError(f"model_type {cfg.get('model_type')!r} is not one of {', '.join(FAMILY_TEXT_TYPE.values())}")
+
+
+def with_seed(cfg: dict, seed: int) -> dict:
+    """The config as written to disk. `seed` derives the n-gram multipliers, so only a config with an n-gram table carries it
+    (a dense `qwen4` config has no such key)."""
+    return {**cfg, "seed": seed} if "ngram_size" in cfg else dict(cfg)
+
+
 def build_model(torch, transformers, cfg: dict, seed: int, *, meta: bool = False):
     """The model for `cfg` (through the dense shim when a layer is dense) under `manual_seed(seed)`. With `meta` the parameters have a
     shape and no storage, so a 4-billion-parameter model can be counted without allocating it. The weights written and the weights
     counted come from this one function, so the estimate cannot describe a different model from the file."""
     shim = load_module("qwen4_dense", TEMPLATES / "qwen4_dense.py")
-    raw = {**cfg, "seed": seed}                      # the n-gram buffers are drawn from the config's seed
-    config = shim.prepare_config(transformers, raw) if shim.needs_dense_shim(raw) else transformers.AutoConfig.for_model(**raw)
+    raw = with_seed(cfg, seed)                       # the n-gram buffers are drawn from the config's seed
+    family = family_of(cfg)
+    # The shim exists for qwen4_exp only. The PR 51678 classes build their own dense or MoE block, so they never use it.
+    use_shim = family == "qwen4_exp" and shim.needs_dense_shim(raw)
+    cls = getattr(transformers, FAMILY_CLASS[family], None)
+    if cls is None:
+        raise ValueError(f"this transformers ({transformers.__version__}) has no {FAMILY_CLASS[family]}; "
+                         "qwen4 and qwen4_moe need a build of main from 2026-12-03 or later (scripts/reference_venv.py with a git spec)")
+    config = shim.prepare_config(transformers, raw) if use_shim else transformers.AutoConfig.for_model(**raw)
     torch.manual_seed(seed)
     with (torch.device("meta") if meta else contextlib.nullcontext()):
-        with (shim.dense_layers() if shim.needs_dense_shim(raw) else contextlib.nullcontext()):
-            return transformers.Qwen4ExpForCausalLM(config)
+        with (shim.dense_layers() if use_shim else contextlib.nullcontext()):
+            return cls(config)
 
 
 def estimate_bytes(torch, transformers, cfg: dict, *, seed: int = 1234, tokenizer: bool = True) -> dict:
@@ -435,7 +518,35 @@ def layer_blocks(model) -> list[str]:
     return [type(layer.mlp).__name__ for layer in model.model.layers]
 
 
-def run_reference(snapshot: Path, prompts: list[list[int]], out_dir: Path, *, n_new: int = N_NEW) -> dict:
+def indexer_modules(model) -> list:
+    """The QSA indexer modules of a loaded model (one per indexed-attention layer); they carry `block_topk` and `token_budget`."""
+    return [m for m in model.modules() if hasattr(m, "block_topk") and hasattr(m, "token_budget") and hasattr(m, "compress_ratio")]
+
+
+def indexer_check(torch, model, prompts: list[list[int]]) -> dict:
+    """For each prompt: the largest absolute difference between the last-position logits with the real indexer budget and with the budget
+    lifted so every block is kept (plain causal attention). A difference of 0 means the indexer did not change the output for that
+    prompt, so the weights and selection logic were not exercised by it. Nothing about whether the selection is the right one."""
+    mods = indexer_modules(model)
+    out = {"indexer_modules": len(mods), "budget": mods[0].token_budget if mods else None, "per_prompt": []}
+    for ids in prompts:
+        with torch.inference_mode():
+            real = model(input_ids=torch.tensor([ids], dtype=torch.long), use_cache=False).logits[0, -1].float()
+            saved = [(m.token_budget, m.block_topk) for m in mods]
+            try:
+                for m in mods:      # a budget that covers the whole prompt; the selection buffer is sized from token_budget
+                    m.token_budget = len(ids) + m.compress_ratio
+                    m.block_topk = m.token_budget // m.compress_ratio
+                lifted = model(input_ids=torch.tensor([ids], dtype=torch.long), use_cache=False).logits[0, -1].float()
+            finally:
+                for m, (budget, topk) in zip(mods, saved):
+                    m.token_budget, m.block_topk = budget, topk
+        diff = float((real - lifted).abs().max())
+        out["per_prompt"].append({"length": len(ids), "max_abs_logit_diff_vs_all_blocks": round(diff, 6), "exercised": diff > 0})
+    return out
+
+
+def run_reference(snapshot: Path, prompts: list[list[int]], out_dir: Path, *, n_new: int = N_NEW, long_prompt: int | None = None) -> dict:
     """Load the snapshot the way stage 1 does (reference_gate.load_model, which uses the dense shim for a dense layer) and decode
     `n_new` tokens greedily for each prompt, one full forward pass per token with no cache. Writes `out_dir` files; raises
     ReferenceRefused before writing any ids when the load is not clean. Files from an earlier run are removed first, so a refresh that
@@ -451,6 +562,14 @@ def run_reference(snapshot: Path, prompts: list[list[int]], out_dir: Path, *, n_
         write_json(out_dir / "load-report.json", load)
         raise ReferenceRefused("the weights did not load cleanly, so no reference was recorded (missing keys, unexpected keys or "
                                f"mismatches would leave random fill-in weights): { {k: v[:5] for k, v in problems.items()} }")
+
+    check = indexer_check(torch, model, prompts)
+    if long_prompt:
+        # The long prompt exists to exercise the indexer (issue 638). A reference whose long prompt is unchanged by the indexer would
+        # say nothing about it, so it is refused.
+        last = check["per_prompt"][-1]
+        if check["indexer_modules"] == 0 or last["length"] != long_prompt or not last["exercised"]:
+            raise ReferenceRefused(f"the long prompt ({long_prompt} ids) did not exercise the indexer: {check}")
 
     def forward(seq):
         with torch.inference_mode():
@@ -484,7 +603,7 @@ def run_reference(snapshot: Path, prompts: list[list[int]], out_dir: Path, *, n_
     shim_sha = (load.get("dense_qwen4") or {}).get("shim_sha256")
     write_json(out_dir / "load-report.json", load)
     write_json(out_dir / "reference-ids.json", {
-        "n_new": n_new, "torch": torch.__version__, "transformers": transformers.__version__, "shim_sha256": shim_sha,
+        "n_new": n_new, "indexer_check": check, "torch": torch.__version__, "transformers": transformers.__version__, "shim_sha256": shim_sha,
         "note": "greedy, one full forward pass per token, bf16 on the CPU. `gap` is the top-1 minus top-2 logit: a port's first "
                 "differing position with a small gap is a near-tie, with a large gap it is a wrong port.",
         "prompts": records})
@@ -498,7 +617,7 @@ def run_reference(snapshot: Path, prompts: list[list[int]], out_dir: Path, *, n_
 # ---- the manifest and the driver ------------------------------------------------------------------------------------
 
 def write_manifest(out: Path, cfg: dict, variant: str, seed: int, layers: int, weight_scale: float, *, width: str = "tiny",
-                   overrides: dict | None = None, estimate: dict | None = None) -> dict:
+                   overrides: dict | None = None, estimate: dict | None = None, long_prompt: int | None = None) -> dict:
     """`size` holds the estimate made before the write (null when a snapshot made before the estimate existed is refreshed) and the
     bytes on disk now: the weights file, and every file except this manifest."""
     import torch
@@ -510,7 +629,7 @@ def write_manifest(out: Path, cfg: dict, variant: str, seed: int, layers: int, w
             "actual_weights_bytes": weights.stat().st_size if weights.is_file() else None,
             "actual_total_bytes": sum(p.stat().st_size for p in paths)}
     manifest = {"provisional": "built from public readings of an unreleased model; random weights", "variant": variant, "seed": seed,
-                "layers": layers, "weight_scale": weight_scale, "width": width, "overrides": dict(overrides or {}), "size": size,
+                "family": family_of(cfg), "long_prompt": long_prompt, "layers": layers, "weight_scale": weight_scale, "width": width, "overrides": dict(overrides or {}), "size": size,
                 "dimensions": cfg,
                 "shim_sha256": sha256(TEMPLATES / "qwen4_dense.py"), "torch": torch.__version__,
                 "transformers": transformers.__version__, "python": platform.python_version(), "files": files}
@@ -519,9 +638,11 @@ def write_manifest(out: Path, cfg: dict, variant: str, seed: int, layers: int, w
 
 
 def make(out: Path, variant: str, seed: int, layers: int, *, tokenizer: bool, reference: bool, weight_scale: float,
-         n_new: int = N_NEW, width: str = "tiny", overrides: dict | None = None, max_gb: float = DEFAULT_MAX_GB) -> int:
+         n_new: int = N_NEW, width: str = "tiny", overrides: dict | None = None, max_gb: float = DEFAULT_MAX_GB,
+         family: str = "qwen4_exp", indexer_budget: int | None = None, long_prompt: int | None = None, ple: bool = True) -> int:
     check_max_gb(max_gb)
-    cfg = build_config(variant, layers, width, overrides)
+    cfg = build_config(variant, layers, width, overrides, family=family, indexer_budget=indexer_budget, ple=ple)
+    check_long_prompt(cfg, long_prompt)
     out = check_output_dir(out)
     torch, transformers = import_stack()
     estimate = estimate_bytes(torch, transformers, cfg, seed=seed, tokenizer=tokenizer)
@@ -529,21 +650,22 @@ def make(out: Path, variant: str, seed: int, layers: int, *, tokenizer: bool, re
         f"tokenizer {estimate['tokenizer'] / GB:.3f} GB)")
     check_size(estimate["total"], max_gb, free_bytes(out), where=f" under {out}")       # before the directory exists
     out.mkdir(parents=True, exist_ok=True)
-    write_json(out / "config.json", {**cfg, "seed": seed})
+    write_json(out / "config.json", with_seed(cfg, seed))
     write_json(out / "generation_config.json", {"do_sample": False, "eos_token_id": SPECIAL_IDS["<eos>"],
                                                 "pad_token_id": SPECIAL_IDS["<pad>"], "bos_token_id": SPECIAL_IDS["<bos>"]})
-    say(f"building the {variant} model ({layers} layers, seed {seed}, width {width}{', overrides ' + json.dumps(overrides) if overrides else ''})")
+    say(f"building the {family} {variant} model ({layers} layers, seed {seed}, width {width}{', overrides ' + json.dumps(overrides) if overrides else ''})")
     write_weights(torch, transformers, cfg, seed, out, weight_scale)
     if tokenizer:
         write_tokenizer(transformers, out, cfg["vocab_size"])
-    prompts = make_prompts(seed)
+    prompts = make_prompts(seed, long_prompt)
     write_json(out / "prompts.json", {"prompts": prompts, "note": "token ids in the byte-token range; no tokenizer is needed"})
     if reference:
         try:
-            run_reference(out, prompts, out / "reference", n_new=n_new)
+            run_reference(out, prompts, out / "reference", n_new=n_new, long_prompt=long_prompt)
         except ReferenceRefused as exc:
             return refuse(str(exc), 3)
-    manifest = write_manifest(out, cfg, variant, seed, layers, weight_scale, width=width, overrides=overrides, estimate=estimate)
+    manifest = write_manifest(out, cfg, variant, seed, layers, weight_scale, width=width, overrides=overrides, estimate=estimate,
+                              long_prompt=long_prompt)
     say(f"wrote {out} ({manifest['size']['actual_total_bytes'] / GB:.2f} GB on disk)")
     return 0
 
@@ -554,7 +676,9 @@ def reference_only(snapshot: Path, n_new: int = N_NEW) -> int:
     if not prompts_path.is_file():
         return refuse(f"{prompts_path} is missing", 2)
     try:
-        run_reference(snapshot, json.loads(prompts_path.read_text())["prompts"], snapshot / "reference", n_new=n_new)
+        manifest_path = snapshot / "tiny-qwen4-manifest.json"
+        long_prompt = json.loads(manifest_path.read_text()).get("long_prompt") if manifest_path.is_file() else None
+        run_reference(snapshot, json.loads(prompts_path.read_text())["prompts"], snapshot / "reference", n_new=n_new, long_prompt=long_prompt)
     except ReferenceRefused as exc:
         return refuse(str(exc), 3)
     refresh_manifest(snapshot)
@@ -573,13 +697,21 @@ def refresh_manifest(snapshot: Path) -> dict:
     was = old.get("size") if isinstance(old.get("size"), dict) else {}
     estimate = {"weights": was.get("estimated_weights_bytes"), "total": was.get("estimated_total_bytes")}      # the estimate made at write time
     return write_manifest(snapshot, cfg, variant, old.get("seed", seed), old.get("layers", cfg["num_hidden_layers"]),
-                          old.get("weight_scale", 1.0), width=old.get("width", "unknown"), overrides=old.get("overrides"), estimate=estimate)
+                          old.get("weight_scale", 1.0), width=old.get("width", "unknown"), overrides=old.get("overrides"), estimate=estimate,
+                          long_prompt=old.get("long_prompt"))
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", help="a new directory outside the repository checkout (the snapshot directory)")
-    ap.add_argument("--variant", choices=VARIANTS, default="dense")
+    ap.add_argument("--family", choices=FAMILIES, default="qwen4_exp",
+                    help="qwen4_exp (transformers 5.19.0, the default), or qwen4 (dense) / qwen4_moe, the classes of transformers PR 51678 "
+                         "(a build of main from 2026-12-03 or later; variant dense for qwen4, moe for qwen4_moe)")
+    ap.add_argument("--indexer-budget", type=int, help="the indexer budget in tokens (a multiple of the compress ratio 4); default 16")
+    ap.add_argument("--long-prompt", type=int, metavar="N",
+                    help=f"add a prompt of N ids, N above {LONG_PROMPT_FACTOR} x the indexer budget, and refuse the reference unless the indexer changes its logits")
+    ap.add_argument("--no-ple", action="store_true", help="write no per-layer embedding layer (ple_layer_ids = [])")
+    ap.add_argument("--variant", choices=VARIANTS, default=None, help="default: dense (moe for --family qwen4_moe)")
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--layers", type=int, default=4, help="a positive multiple of 4")
     ap.add_argument("--width", choices=WIDTHS, default="tiny",
@@ -598,10 +730,12 @@ def main(argv=None) -> int:
         return reference_only(Path(args.reference_only), args.n_new)
     if not args.out:
         return refuse("--out is required", 2)
+    variant = args.variant or ("moe" if args.family == "qwen4_moe" else "dense")
     try:
-        return make(Path(args.out), args.variant, args.seed, args.layers, tokenizer=not args.no_tokenizer,
+        return make(Path(args.out), variant, args.seed, args.layers, tokenizer=not args.no_tokenizer,
                     reference=not args.no_reference, weight_scale=args.weight_scale, n_new=args.n_new, width=args.width,
-                    overrides=parse_overrides(args.set), max_gb=args.max_gb)
+                    overrides=parse_overrides(args.set), max_gb=args.max_gb, family=args.family,
+                    indexer_budget=args.indexer_budget, long_prompt=args.long_prompt, ple=not args.no_ple)
     except ValueError as exc:
         return refuse(str(exc), 2)
 

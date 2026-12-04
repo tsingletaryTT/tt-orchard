@@ -6376,3 +6376,19 @@ Operator prompt: "select 5 of our most recent issues to cluster together", then 
 - Printed tool calls from `moconnor/qwen3.8-27b-qb2-regen`: the first bundle update made the parser accept `<|im_start|>function=`, which hid a model-side slip. The root cause was in the engine: the FastPrefill path packed the BFP4 KV cache with a hardware pack that truncates, while decode rounded to nearest, so prefilled K and V lost 25 to 37 percent of their norm and long-context attention flattened. A second update (engine commit `5de6962`) fixed it; an earlier fix (`d7eac8e`) had also stopped a tokenizer span split from breaking byte-pair merges. I confirmed the code changes in the public bundle source (`bfp8_half_to_bfp4_rne`, the parser, `ordinary_spans`); the probability numbers are the owner's and were not re-run here. The coder was not restarted on the new build.
 - Issues: new 901 (record the format-token probability, flag lenient parses), 902 (token-boundary check), 903 (prefill-against-decode KV check and a pack-rounding check), 904 (transformers Qwen4 facts); comments on 889, 890, 891, 638, 702, 723 and 844.
 - transformers PR 51678 read: dense `qwen4` (40 layers, hidden 2048, `indexed_attention` every fourth layer, budget 2048, ratio 4) and `qwen4_moe` (512 experts, 10 active). Change: `drop_check` types and the MoE required keys, `KNOWN_MINIMUMS` rows at 5.26.0.dev0, two fixtures of the code defaults (marked not published), tests with a mutation for each guard.
+
+## 2026-12-03 (Qwen4 mocks follow transformers PR 51678)
+- Prompt (operator): update the Qwen4 mock (tiny checkpoints and the frankenmodel generator) to match what PR 51678 shipped; CPU only.
+- `make_checkpoint.py` gained `--family qwen4|qwen4_moe` (flat `qwen4_text` and `qwen4_moe_text` configs, layer type `indexed_attention`, PLE on the
+  MoE one, `--no-ple`), `--indexer-budget` and `--long-prompt`. A long prompt must be above twice the budget, and the reference is refused unless
+  lifting the budget changes that prompt's logits (issue 638). `reference_run.py` records shapes, finite logits, cached against uncached decode and
+  the indexer check. The default family is still `qwen4_exp`, unchanged.
+- Reference venv built from the merge commit `e5f7ee3` (5.26.0.dev0). Both tiny families load clean in the PR's classes and decode on the CPU, with
+  the cache giving the same ids as the no-cache loop. The PR's own unit tests ran in part: see `docs/run-logs/2026-12-03-qwen4-pr51678-mock.md`.
+- `make_franken.py --target qwen4_text`: the franken loads in `Qwen4ForCausalLM` with no shim, the float32 identity proof holds on a synthetic base,
+  and a real K=20 bf16 run gave the same 32 greedy ids as the 2026-11-08 `qwen4_exp` record (14 distinct ids).
+- Corrections found on the way: `ple_embed_dim` defaults to `hidden_size` in the PR's config (issue 904 said no default); `qwen4_moe` has no
+  `mlp_only_layers`, so there is no mixed dense and MoE form; PLE is allowed on linear-attention layers only. The hazard row and the reference-gate skill
+  no longer say there is no upstream dense reference.
+- Tests: 30 new in `tests/test_tiny_qwen4_pr51678.py`, 5 in `tests/test_make_franken.py`, 1 in `tests/test_hazards.py`. Fourteen mutations (one per guard)
+  each turned a test red. Real-forward tests need `ORCHARD_QWEN4_PR_PYTHON` and skip without it.
