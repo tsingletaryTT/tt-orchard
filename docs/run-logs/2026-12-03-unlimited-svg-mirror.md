@@ -42,7 +42,22 @@ Results on the shapes image:
 | decode top-1 against the reference's next id (teacher-forced), 8 steps | 8 of 8 | 8 of 8 |
 
 The fp32 mirror is further from the capture than the bf16 mirror in comparison 1 because the capture itself carries bf16 rounding; the capture is the reference of record, so the bf16 mirror measures the op decomposition.
-Free-running, all four images give worst layer cosine 0.9989 to 0.9994 (bf16) and logits cosine 0.9995 to 0.9997, with top-1 equal and 8 of 8 decode matches on every image. The teacher-forced comparisons were recorded for the shapes image only.
+Free-running, all four images give worst layer cosine 0.9989 to 0.9994 (bf16) and logits cosine 0.9995 to 0.9997, with top-1 equal and 8 of 8 decode matches on every image. The three comparisons were then run for the other images too (bf16 mirror, expert loop, same method as the shapes column):
+
+| comparison (bf16 mirror) | shapes | chart | icon | flow |
+|---|---|---|---|---|
+| 1. captured routing, prefill, worst layer, relative error | 6.1e-06 | 6.5e-06 | 9.8e-06 | 1.0e-05 |
+| 1. captured routing, 8 decode steps, worst relative error | 4.9e-05 | 0.0 | 0.0 | 6.2e-05 |
+| 2. own routing, prefill, relative error, layers 1 to 11 (layer 0 is 0.0) | 0.0023 to 0.0070 | 0.0025 to 0.0062 | 0.0026 to 0.0066 | 0.0020 to 0.0065 |
+| 2. own routing, 8 decode steps, worst relative error | 0.037 | 0.0071 | 0.0075 | 0.011 |
+| 3. free-running prefill, layer cosine, worst | 0.99899 | 0.99893 | 0.99942 | 0.99928 |
+| 3. free-running prefill, relative error at layers 1, 5, 11 | 0.0030, 0.0083, 0.045 | 0.0030, 0.0090, 0.046 | 0.0031, 0.0082, 0.034 | 0.0036, 0.0080, 0.038 |
+| prefill logits cosine, top-1 | 0.99964, equal | 0.99950, equal | 0.99974, equal | 0.99959, equal |
+| decode logits cosine, worst of steps 0 to 7 | 0.9953 | 0.9979 | 0.9995 | 0.9994 |
+| decode top-1, teacher-forced, 8 steps | 8 of 8 | 8 of 8 | 8 of 8 | 8 of 8 |
+| router agreement, free-running, layer 1 and layer 11 | 0.976, 0.715 | 0.984, 0.713 | 0.984, 0.781 | 0.974, 0.755 |
+
+In comparison 1 a decode relative error of 0.0 means every decode layer matched the capture bit for bit on those 8 steps. The summaries were computed from the per-image JSON files by the same script on all four images (it reproduces the shapes column above). The worst case across the four images for the arithmetic is 1.0e-05 (comparison 1), and for routing included 0.037 on one decode step of the shapes image where the two top-six sets differ at a near-tie.
 
 Router agreement (share of the 1,060 prefill tokens whose six chosen experts are the reference's): free-running, 0.976 at layer 1 falling to 0.715 at layer 11; teacher-forced on the reference input, 0.945 to 0.99 (1.4 to 5.5 percent of tokens differ), with the largest weight difference on matching rows 0.004.
 Rounding the routing weights to bf16 (what a bf16 multiply on a chip does) changes a layer's output by 0.06 to 0.13 percent relative.

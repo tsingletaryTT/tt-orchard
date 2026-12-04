@@ -57,6 +57,10 @@ def compute_verdict(res, n_layers, full, decode_steps):
     prefill layer and every expected decode step and layer must be present, and every recorded prefill layer is held to LAYER_COS_MIN and every
     recorded decode layer to DECODE_LAYER_COS_MIN, in partial runs (--layers N) too."""
     why = []
+    if type(decode_steps) is not int or decode_steps < 1:
+        # no decode loop means no decode check: matching prefill alone must not count as a pass
+        why.append(f"decode steps must be a whole number of at least 1, got {decode_steps!r}: decode was not checked")
+        decode_steps = 0
     for i in range(n_layers):
         v = res.get("prefill", {}).get(i, res.get("prefill", {}).get(str(i)))
         if v is None:
@@ -94,9 +98,19 @@ def compute_verdict(res, n_layers, full, decode_steps):
             if lp["cos"] < LOGITS_COS_MIN:
                 why.append(f"prefill logits cosine {lp['cos']:.5f} < {LOGITS_COS_MIN}")
         ok = sum(1 for r in res.get("decode", {}).values() if r.get("match"))
-        if ok != decode_steps:
+        if decode_steps and ok != decode_steps:
             why.append(f"decode top-1 matched {ok} of {decode_steps} steps")
     return why
+
+
+def add_teardown_error(res, code, tb):
+    """Record a failure to close the device. The result is a failure whatever the run did, the traceback goes next to the run's own (`crash`, if any),
+    and the exit status is 2. Returns the new exit status."""
+    res["teardown_crash"] = tb
+    v = res.setdefault("verdict", {"pass": False, "reasons": []})
+    v["pass"] = False
+    v["reasons"] = [*v.get("reasons", []), "teardown failed"]
+    return 2
 
 
 def main():
@@ -111,9 +125,17 @@ def main():
     ap.add_argument("--max-len", type=int, default=2048)
     ap.add_argument("--decode-steps", type=int, default=8)
     ap.add_argument("--device-id", type=int, default=0)
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--out")
+    known, _ = pre.parse_known_args()
+    if known.out:
+        Path(known.out).unlink(missing_ok=True)   # an older result must not stand for this run, even when the other arguments are refused below
     a = ap.parse_args()
+    if a.decode_steps < 1:
+        sys.exit("--decode-steps must be at least 1: with none, the decode loop and its checks do not run")
     res = {"config": vars(a), "prefill": {}, "decode": {}}
     dev = None
+    code = 2                                   # replaced when the run reaches a verdict
     try:
         import ttnn
         import ttnn_port as P
@@ -171,10 +193,14 @@ def main():
         res["verdict"] = {"pass": False, "reasons": ["crash"]}
         code = 2
     finally:
-        if dev is not None:
-            import ttnn
-            ttnn.close_device(dev)
-        Path(a.out).write_text(json.dumps(res, indent=1))
+        try:
+            if dev is not None:
+                import ttnn
+                ttnn.close_device(dev)
+        except Exception:  # noqa: BLE001 - kept next to the run's own traceback; the result is still written
+            code = add_teardown_error(res, code, traceback.format_exc())
+        finally:
+            Path(a.out).write_text(json.dumps(res, indent=1))
     print(json.dumps(res["verdict"]), flush=True)
     sys.exit(code)
 

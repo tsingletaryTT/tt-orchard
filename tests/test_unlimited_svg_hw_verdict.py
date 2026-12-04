@@ -110,3 +110,91 @@ def test_decode_layer_floor_is_looser_than_the_prefill_floor():
     r = result(2)
     r["decode"][0]["layers"][1]["cos"] = 0.98
     assert any("decode step 0 layer 1" in w for w in why(r, 2))
+
+
+# ---- decode step counts and the result file (Copilot review of PR 909, round 2) ---------------------------------------------------------------
+@pytest.mark.parametrize("steps", [0, -1, 1.5, True])
+def test_a_decode_step_count_below_one_or_not_a_whole_number_is_not_a_pass(steps):
+    """With no decode steps the decode loop and its checks do not run, so matching prefill alone must not read as a pass of the decode."""
+    r = result(1, steps=0)
+    reasons = hw_test.compute_verdict(r, 1, False, steps)
+    assert reasons and any("decode" in x for x in reasons), reasons
+
+
+def test_one_decode_step_still_passes_a_clean_partial_result():
+    assert hw_test.compute_verdict(result(1, steps=1), 1, False, 1) == []
+
+
+@pytest.fixture()
+def cli(tmp_path, monkeypatch):
+    """hw_test.main on the fake ttnn, with a spy on open_device. Returns run(*flags) -> (exit code or message, result dict or None, devices opened)."""
+    from test_unlimited_svg_port import TINY  # noqa: F401
+    import fake_ttnn
+    import ttnn_port
+    monkeypatch.setitem(sys.modules, "ttnn", sys.modules.get("ttnn"))
+    tt = fake_ttnn.install()
+    opened = []
+    real_open = tt.open_device
+    monkeypatch.setattr(tt, "open_device", lambda *a, **k: (opened.append(1), real_open(*a, **k))[1])
+    import torch
+    cap = tmp_path / "cap.pt"
+    torch.save({}, cap)
+    out = tmp_path / "out.json"
+
+    def run(*flags, weights=None):
+        monkeypatch.setattr(sys, "argv", ["hw_test.py", "--weights", str(weights or tmp_path / "missing.safetensors"), "--cap", str(cap), "--out", str(out),
+                                          "--max-len", "128", *flags])
+        with pytest.raises(SystemExit) as e:
+            hw_test.main()
+        import json
+        return e.value.code, (json.loads(out.read_text()) if out.exists() else None), len(opened)
+    run.out, run.tt = out, tt
+    return run
+
+
+@pytest.mark.parametrize("steps", ["-1", "0"])
+def test_main_refuses_a_decode_step_count_below_one_before_the_device_opens(cli, steps):
+    code, res, opened = cli("--layers", "1", "--decode-steps", steps)
+    assert isinstance(code, str) and "decode-steps" in code
+    assert opened == 0 and res is None
+
+
+def test_main_refuses_a_non_integer_decode_step_count(cli):
+    code, res, opened = cli("--layers", "1", "--decode-steps", "1.5")
+    assert code == 2 and opened == 0 and res is None                      # argparse's own refusal
+
+
+def test_a_stale_result_file_is_removed_at_the_start(cli):
+    cli.out.write_text('{"verdict": {"pass": true, "reasons": []}}')
+    code, res, opened = cli("--layers", "1", "--decode-steps", "-1")
+    assert not cli.out.exists()                                            # an old pass cannot stand for this run
+
+
+def test_a_stale_result_file_is_removed_even_when_argparse_refuses_the_arguments(cli):
+    cli.out.write_text('{"verdict": {"pass": true, "reasons": []}}')
+    code, res, opened = cli("--layers", "1", "--decode-steps", "1.5")
+    assert code == 2 and not cli.out.exists()
+
+
+def test_a_stale_pass_is_replaced_by_this_runs_crash(cli):
+    cli.out.write_text('{"verdict": {"pass": true, "reasons": []}}')
+    code, res, opened = cli("--layers", "1")                               # the weights file is missing, so the run crashes
+    assert code == 2 and res["verdict"]["pass"] is False and "crash" in res
+
+
+def test_a_failing_close_keeps_both_tracebacks_and_still_writes_a_failing_result(cli, monkeypatch):
+    def bad_close(dev):
+        raise RuntimeError("close failed")
+    monkeypatch.setattr(cli.tt, "close_device", bad_close)
+    code, res, opened = cli("--layers", "1")
+    assert opened == 1 and code == 2
+    assert "missing.safetensors" in res["crash"] or "No such file" in res["crash"] or "Error" in res["crash"]    # the run's own traceback is kept
+    assert "close failed" in res["teardown_crash"]
+    assert res["verdict"]["pass"] is False and "teardown failed" in res["verdict"]["reasons"] and "crash" in res["verdict"]["reasons"]
+
+
+def test_a_failing_close_after_a_passing_run_makes_it_a_failure():
+    res = {"verdict": {"pass": True, "reasons": []}}
+    code = hw_test.add_teardown_error(res, 0, "Traceback ... close failed")
+    assert code == 2 and res["verdict"]["pass"] is False and res["teardown_crash"].endswith("close failed")
+    assert res["verdict"]["reasons"] == ["teardown failed"]
