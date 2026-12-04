@@ -35,7 +35,7 @@ def prefilled(path, **kw):
 TOKENS = [5, 17, 200, 9, 33, 1]
 
 
-@pytest.mark.parametrize("mode", ["dense", "dense_loop"])
+@pytest.mark.parametrize("mode", ["dense", "dense_loop", "sparse"])
 def test_static_decode_matches_the_host_router_decode(tiny, mode):
     W, path = tiny
     ref, new = prefilled(path), prefilled(path, moe_decode=mode)
@@ -59,7 +59,7 @@ def test_device_router_selects_what_the_host_router_selects(tiny, mode):
     assert int((got > 0).sum()) == TINY["TOPK"]
 
 
-@pytest.mark.parametrize("mode", ["dense", "dense_loop"])
+@pytest.mark.parametrize("mode", ["dense", "dense_loop", "sparse"])
 def test_moe_static_equals_the_mirror_with_the_same_routing(tiny, mode):
     W, path = tiny
     p = build(path, moe_decode=mode)
@@ -71,10 +71,11 @@ def test_moe_static_equals_the_mirror_with_the_same_routing(tiny, mode):
     assert _cos(got, want) > 0.9999
 
 
-def test_trace_replay_equals_eager_static_decode_and_follows_the_position(tiny):
+@pytest.mark.parametrize("mode", ["dense", "sparse"])
+def test_trace_replay_equals_eager_static_decode_and_follows_the_position(tiny, mode):
     W, path = tiny
     ref = prefilled(path)                                                # the host-router decode, an independent path
-    eager, traced = prefilled(path, moe_decode="dense"), prefilled(path, moe_decode="dense")
+    eager, traced = prefilled(path, moe_decode=mode), prefilled(path, moe_decode=mode)
     traced.enable_trace()
     for t in TOKENS:                                                     # six steps: the position changes every step
         a, b = eager.decode_static(t), traced.decode_static(t, traced=True)
@@ -90,9 +91,10 @@ HOST_TRAFFIC = {
 }
 
 
-def test_capture_passes_without_host_traffic(tiny):
+@pytest.mark.parametrize("mode", ["dense", "sparse"])
+def test_capture_passes_without_host_traffic(tiny, mode):
     W, path = tiny
-    prefilled(path, moe_decode="dense").enable_trace()
+    prefilled(path, moe_decode=mode).enable_trace()
 
 
 @pytest.mark.parametrize("kind", sorted(HOST_TRAFFIC))
@@ -110,6 +112,34 @@ def test_static_decode_needs_a_static_moe_mode(tiny):
     with pytest.raises(ValueError):
         prefilled(path).decode_static(1)
     with pytest.raises(ValueError):
-        build(path, moe_decode="sparse")
+        build(path, moe_decode="sparsest")
     with pytest.raises(ValueError):
         prefilled(path).enable_trace()
+
+
+def test_sparse_reads_exactly_the_routers_six_experts(tiny):
+    """The point of the sparse step: each expert projection touches the router's six experts and no others (the dense step touches all of them)."""
+    W, path = tiny
+    p = prefilled(path, moe_decode="sparse")
+    fake = sys.modules["ttnn"]
+    fake.sparse_reads.clear()
+    p.decode_static(5)
+    reads = list(fake.sparse_reads)
+    assert len(reads) == 3 * (TINY["NL"] - 1)                              # gate, up and down in each MoE layer
+    for ids in reads:
+        assert len(ids) == TINY["TOPK"] and len(set(ids)) == TINY["TOPK"] < TINY["NE"]
+    for layer in range(TINY["NL"] - 1):                                    # the three projections of one layer use the same six, in the same order
+        assert reads[3 * layer] == reads[3 * layer + 1] == reads[3 * layer + 2]
+
+
+def test_sparse_router_returns_the_host_routers_experts_and_weights(tiny):
+    W, path = tiny
+    p = build(path, moe_decode="sparsest")
+    g = torch.Generator().manual_seed(4)
+    x = (torch.randn(1, 1, 1, TINY["H"], generator=g) * 3).bfloat16()
+    vals, idx = p._router_topk(p.layers[1], p._up(x))
+    ids, w = ttnn_port.route_host(x.reshape(1, -1), p.layers[1]["gate_w_host"])
+    got = dict(zip(idx.t.reshape(-1).tolist(), vals.t.float().reshape(-1).tolist()))
+    want = dict(zip(ids[0].tolist(), w[0].tolist()))
+    assert got.keys() == want.keys()
+    assert all(abs(got[k] - want[k]) <= 0.01 * want[k] + 1e-6 for k in want)       # weights are the bf16 top-k values: within bf16 rounding

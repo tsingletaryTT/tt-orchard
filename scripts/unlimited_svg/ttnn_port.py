@@ -96,6 +96,16 @@ def route_host(x: torch.Tensor, gate_w: torch.Tensor) -> tuple[torch.Tensor, tor
     return ids, w
 
 
+def sparse_grid(n: int) -> tuple[int, int]:
+    """Core grid (x, y) for a sparse_matmul with output width n: one tile column per core, as the op's own indexed-mode tests lay it out
+    (tests/ttnn/unit_tests/operations/matmul/test_sparse_matmul_indexed.py in tt-metal). n=896 gives 4 x 7, n=1280 gives 4 x 10."""
+    nt = -(-n // TILE)
+    for d in range(min(10, nt), 0, -1):
+        if nt % d == 0 and nt // d <= 10:
+            return nt // d, d
+    return 1, 1
+
+
 def pad_to(n: int, m: int) -> int:
     return -(-n // m) * m
 
@@ -111,8 +121,8 @@ class UnlimitedSVGPort:
             raise ValueError(f"router must be 'host' or 'device', got {router!r}")
         if decode_attn not in ("sdpa", "matmul"):
             raise ValueError(f"decode_attn must be 'sdpa' or 'matmul', got {decode_attn!r}")
-        if moe_decode not in ("host", "dense", "dense_loop"):
-            raise ValueError(f"moe_decode must be 'host', 'dense' or 'dense_loop', got {moe_decode!r}")
+        if moe_decode not in ("host", "dense", "dense_loop", "sparse"):
+            raise ValueError(f"moe_decode must be 'host', 'dense', 'dense_loop' or 'sparse', got {moe_decode!r}")
         if max_len % 128:
             raise ValueError("max_len must be a multiple of 128 (the SDPA key chunk)")
         self.dev, self.log, self.router, self.decode_attn = dev, log, router, decode_attn
@@ -169,7 +179,7 @@ class UnlimitedSVGPort:
                 if self.static:
                     d["gate_w32"] = ttnn.from_torch(d["gate_w_host"].float().t().contiguous(), device=self.dev, dtype=ttnn.float32,
                                                     layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                if self.moe_decode == "dense":
+                if self.moe_decode in ("dense", "sparse"):
                     d["stack"] = {n: self._stack(p, n) for n in ("gate", "up", "down")}
             self.layers.append(d)
             self.log(f"loaded layer {i}")
@@ -349,10 +359,18 @@ class UnlimitedSVGPort:
         self.kv_mc = ttnn.create_sharded_memory_config(shape=(TILE, HD), core_grid=ttnn.CoreGrid(y=1, x=1), strategy=ttnn.ShardStrategy.HEIGHT,
                                                        orientation=ttnn.ShardOrientation.ROW_MAJOR, use_height_and_width_as_shard_shape=True)
         self.in_dev = None
+        if self.moe_decode == "sparse":
+            pc = lambda n: ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(  # noqa: E731
+                compute_with_storage_grid_size=ttnn.CoreCoord(*sparse_grid(n)), in0_block_w=1, out_subblock_h=1, out_subblock_w=1, out_block_h=1,
+                out_block_w=1, per_core_M=1, per_core_N=1, fuse_batch=False, fused_activation=None, mcast_in0=True)
+            self.sparse_pc_gu, self.sparse_pc_down = pc(MOE_I), pc(H)
+            # `sparsity` is a required operand of the op but the indexed mode does not read it
+            self.sparsity_dummy = ttnn.from_torch(torch.ones(1, 1, 1, NE).bfloat16(), device=self.dev, dtype=ttnn.bfloat16,
+                                                  layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def _need_static(self):
         if not self.static:
-            raise ValueError("the static decode needs moe_decode='dense' or 'dense_loop'")
+            raise ValueError("the static decode needs moe_decode='dense', 'dense_loop' or 'sparse'")
 
     def _host_inputs(self, token, pos):
         """Host tensors (not on the device) for the three per-step inputs: token id, position as uint32 (table row) and as int32 (cache index)."""
@@ -370,13 +388,28 @@ class UnlimitedSVGPort:
             for k, v in h.items():
                 ttnn.copy_host_to_device_tensor(v, self.in_dev[k])
 
+    def _router_probs(self, d, x):
+        """Float32 softmax of the float32 router logits [1,1,1,64], and the same probabilities as bf16 (what ttnn.topk takes)."""
+        ttnn = _ttnn()
+        probs = ttnn.softmax(ttnn.linear(ttnn.typecast(x, ttnn.float32), d["gate_w32"], compute_kernel_config=self.hifi4), dim=-1)
+        return probs, ttnn.typecast(probs, ttnn.bfloat16)
+
+    def _router_topk(self, d, x):
+        """The six chosen experts for one token: (values [1,1,1,6] bf16, the top-6 probabilities in descending order, and ids [1,1,1,6] uint16 ROW_MAJOR,
+        the layout the indexed sparse_matmul wants). Exactly six ids, ties broken by topk's stable order, so a bf16 tie never keeps a seventh expert."""
+        ttnn = _ttnn()
+        _, pb = self._router_probs(d, x)
+        vals, idx = ttnn.topk(pb, TOPK, dim=-1, largest=True, sorted=True, stable=True)
+        if idx.dtype != ttnn.uint16:
+            idx = ttnn.typecast(idx, ttnn.uint16)
+        return vals, ttnn.to_layout(idx, ttnn.ROW_MAJOR_LAYOUT)
+
     def _router_dense(self, d, x):
         """The router for one token on the device. x [1,1,1,1280] bf16. Returns the dense weight row [1,1,1,64] float32: the softmax probability of each of the
         six chosen experts, 0 for the others, not renormalised. Float32 logits and softmax as Hugging Face does; the top-6 threshold comes from the bf16
         probabilities (ttnn.topk takes bf16) and the mask compares bf16 with bf16, so the sixth expert is always kept and a bf16 tie keeps one more."""
         ttnn = _ttnn()
-        probs = ttnn.softmax(ttnn.linear(ttnn.typecast(x, ttnn.float32), d["gate_w32"], compute_kernel_config=self.hifi4), dim=-1)
-        pb = ttnn.typecast(probs, ttnn.bfloat16)
+        probs, pb = self._router_probs(d, x)
         vals, _ = ttnn.topk(pb, TOPK, dim=-1, largest=True, sorted=True, stable=True)
         kth = ttnn.slice(vals, (0, 0, 0, TOPK - 1), (1, 1, 1, TOPK))
         mask = ttnn.typecast(ttnn.ge(pb, kth), ttnn.float32)
@@ -385,6 +418,8 @@ class UnlimitedSVGPort:
     def _moe_static(self, i, d, x):
         """Routed experts plus shared MLP for one token, with no host traffic: every expert runs and the router's dense weight row scales the sum."""
         ttnn = _ttnn()
+        if self.moe_decode == "sparse":
+            return ttnn.add(ttnn.typecast(self._routed_sparse(d, x), ttnn.bfloat16), self._mlp(x, d["shared"]))
         dw = self._router_dense(d, x)
         if self.moe_decode == "dense":
             xr = ttnn.concat([x] * NE, dim=1)                                              # [1,64,1,1280]
@@ -400,6 +435,24 @@ class UnlimitedSVGPort:
                 part = ttnn.multiply(ye, ttnn.slice(dw, (0, 0, 0, e), (1, 1, 1, e + 1)))
                 routed = part if routed is None else ttnn.add(routed, part)
         return ttnn.add(ttnn.typecast(routed, ttnn.bfloat16), self._mlp(x, d["shared"]))
+
+    def _routed_sparse(self, d, x):
+        """The routed experts for one token reading only the six chosen experts: indexed (gather) mode of ttnn.sparse_matmul over the stacked
+        [1,64,K,N] weights, with the router's ids as the `indices` operand. The gate and up outputs are compact ([.., 6, M, 896], slot i is expert
+        ids[i]); the down projection takes that compact input with is_input_a_sparse. The rows are weighted by the bf16 top-6 probabilities (not
+        renormalised) and summed in float32. Returns [1,1,1,1280] float32."""
+        ttnn = _ttnn()
+        vals, idx = self._router_topk(d, x)
+        st = d["stack"]
+        common = dict(sparsity=self.sparsity_dummy, indices=idx, is_input_b_sparse=True, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                      compute_kernel_config=self.hifi4)
+        view = lambda t, n: ttnn.reshape(t, (1, TOPK, 1, n))                                   # noqa: E731
+        g = ttnn.sparse_matmul(x, st["gate"], is_input_a_sparse=False, program_config=self.sparse_pc_gu, **common)
+        u = ttnn.sparse_matmul(x, st["up"], is_input_a_sparse=False, program_config=self.sparse_pc_gu, **common)
+        h = ttnn.multiply(ttnn.silu(view(g, MOE_I)), view(u, MOE_I))
+        y = ttnn.sparse_matmul(h, st["down"], is_input_a_sparse=True, program_config=self.sparse_pc_down, **common)
+        wb = ttnn.typecast(ttnn.permute(ttnn.transpose(vals, 2, 3), (0, 2, 1, 3)), ttnn.float32)   # [1,1,1,6] -> [1,6,1,1]
+        return ttnn.sum(ttnn.multiply(ttnn.typecast(view(y, H), ttnn.float32), wb), dim=1, keepdim=True)
 
     def _attn_static(self, i, d, h, cos, sin, cur):
         ttnn = _ttnn()

@@ -15,7 +15,8 @@ Take a gozer lease before running `hw_test.py`; it opens the chip.
 
 ## Static decode and the decode benchmark (branch `unlimited-svg-trace`)
 
-`UnlimitedSVGPort(..., moe_decode="dense")` (or `"dense_loop"`) adds `decode_static(token, traced=False)` and `enable_trace()`. The step takes the token, the position and the cache index from three device tensors, routes on the device, and has no host read back,
+`UnlimitedSVGPort(..., moe_decode="dense")` (or `"dense_loop"` or `"sparse"`) adds `decode_static(token, traced=False)` and `enable_trace()`. The step takes the token, the position and the cache index from three device tensors, routes on the device, and has no host read back,
 so a ttnn trace can replay it. `moe_decode="host"` (the default) keeps the first port's decode unchanged for parity. `fake_ttnn.py` can record a "trace" and refuses a host read or upload while recording; `tests/test_unlimited_svg_trace.py` uses that.
 The MoE of the static step is dense-masked: every expert runs and the router's weights select, so the weight traffic per token is about 4.8 GB. `bench_decode.py` measures the host-router decode, the static decode and the traced decode side by side (needs a chip and a lease).
 Nothing in this section has run on a chip.
+`moe_decode="sparse"` reads only the six chosen experts per token: the router returns six ids (`uint16`, row-major) and `ttnn.sparse_matmul` in indexed mode multiplies the token row with those six slices of the stacked weights (about 0.4 GB per token, against 4.8 GB for the dense step). It has run on the stand-in only. If the real op refuses an argument, `moe_decode="dense"` is the fallback that has run on a chip. `bench_decode.py --moe-decode sparse` measures it.

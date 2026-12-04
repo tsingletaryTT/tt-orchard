@@ -4,7 +4,7 @@
 
 Run under a gozer lease (this opens the chip). One Blackhole chip is enough.
 
-    python bench_decode.py --weights W.safetensors --cap shapes.pt --out bench.json [--moe-decode dense|dense_loop]
+    python bench_decode.py --weights W.safetensors --cap shapes.pt --out bench.json [--moe-decode dense|dense_loop|sparse]
                            [--steps 48] [--warmup 8] [--trace-region-mb 256] [--variants legacy,static,traced]
 
 Every variant starts from its own prefill of the capture's embeddings and then decodes the same token sequence (the capture's greedy ids, fed as
@@ -38,7 +38,7 @@ def main():
     ap.add_argument("--weights", required=True)
     ap.add_argument("--cap", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--moe-decode", default="dense", choices=["dense", "dense_loop"])
+    ap.add_argument("--moe-decode", default="dense", choices=["dense", "dense_loop", "sparse"])
     ap.add_argument("--steps", type=int, default=48)
     ap.add_argument("--warmup", type=int, default=8)
     ap.add_argument("--trace-region-mb", type=int, default=256)

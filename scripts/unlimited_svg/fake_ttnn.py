@@ -14,8 +14,8 @@ import torch
 
 
 class FakeTensor:
-    def __init__(self, t, dtype="bf16"):
-        self.t, self.dtype = t, dtype
+    def __init__(self, t, dtype="bf16", layout="tile"):
+        self.t, self.dtype, self.layout = t, dtype, layout
 
     @property
     def shape(self):
@@ -40,11 +40,15 @@ def _dt(*xs):
 def install():
     m = types.ModuleType("ttnn")
     m.bfloat16, m.bfloat8_b, m.float32, m.uint32, m.int32 = "bf16", "bf16", "fp32", "u32", "i32"
-    m.TILE_LAYOUT = m.ROW_MAJOR_LAYOUT = m.DRAM_MEMORY_CONFIG = "x"
+    m.TILE_LAYOUT, m.ROW_MAJOR_LAYOUT, m.DRAM_MEMORY_CONFIG = "tile", "rm", "x"
+    m.uint16 = "u16"
     m.MathFidelity = types.SimpleNamespace(HiFi4=4, HiFi2=2, LoFi=0)
     m.init_device_compute_kernel_config = lambda *a, **k: None
-    m.from_torch = lambda t, device=None, dtype="bf16", layout=None, memory_config=None: (
-        FakeTensor(t.clone().long(), "u32") if dtype in ("u32", "i32") else _r(t, dtype))
+    def from_torch(t, device=None, dtype="bf16", layout=None, memory_config=None):
+        out = FakeTensor(t.clone().long(), dtype) if dtype in ("u16", "u32", "i32") else _r(t, dtype)
+        out.layout = layout or "tile"
+        return out
+    m.from_torch = from_torch
     m.to_torch = lambda t: t.t.clone()
     m.linear = lambda x, w, compute_kernel_config=None: _r(_v(x) @ _v(w), _dt(x, w))
     m.matmul = lambda a, b, transpose_b=False, dtype=None, compute_kernel_config=None: _r(
@@ -53,7 +57,11 @@ def install():
     m.multiply = lambda a, b: _r(_v(a) * _v(b), _dt(a, b))
     m.silu = lambda a: _r(torch.nn.functional.silu(_v(a)), _dt(a))
     m.softmax = lambda a, dim=-1: _r(_v(a).softmax(dim), _dt(a))
-    m.typecast = lambda a, dtype: _r(_v(a), dtype)
+    m.typecast = lambda a, dtype: FakeTensor(_v(a).long(), dtype) if dtype in ("u16", "u32", "i32") else _r(_v(a), dtype)
+
+    def to_layout(a, layout, **k):
+        return FakeTensor(_v(a).clone(), a.dtype, layout)
+    m.to_layout = to_layout
 
     def rms_norm(x, epsilon, weight, compute_kernel_config=None):
         xf = _v(x)
@@ -64,6 +72,29 @@ def install():
     m.transpose = lambda a, d0, d1: FakeTensor(_v(a).transpose(d0, d1).contiguous(), a.dtype)
     m.slice = lambda a, s, e, **k: FakeTensor(_v(a)[tuple(slice(i, j) for i, j in zip(s, e))].clone(), a.dtype)
     m.embedding = lambda ids, table, layout=None: FakeTensor(_v(table)[_v(ids).long()], table.dtype)
+
+    m.CoreCoord = lambda x, y: (x, y)
+    m.MatmulMultiCoreReuseMultiCast1DProgramConfig = lambda **k: types.SimpleNamespace(**k)
+    m.sparse_reads = []                                  # the expert ids each indexed sparse_matmul call read, for tests
+
+    def sparse_matmul(a, b, sparsity=None, indices=None, is_input_a_sparse=False, is_input_b_sparse=True, program_config=None, **k):
+        """Only the indexed (gather) mode the port uses, with the checks the real op's contract makes: an on-device uint16 row-major id
+        stick, a bf16 row-major sparsity operand (required and not read), a 1-D multicast program config, and b sparse."""
+        if indices is None or indices.dtype != "u16" or indices.layout != "rm":
+            raise ValueError("indexed sparse_matmul needs a ROW_MAJOR uint16 indices tensor")
+        if sparsity is None or sparsity.dtype != "bf16" or sparsity.layout != "rm":
+            raise ValueError("sparse_matmul needs a bf16 ROW_MAJOR sparsity operand")
+        if program_config is None or not getattr(program_config, "mcast_in0", False) or not is_input_b_sparse:
+            raise ValueError("sparse_matmul needs mcast_in0 and is_input_b_sparse")
+        ids = _v(indices).reshape(-1).tolist()
+        m.sparse_reads.append(list(ids))
+        av, bv = _v(a), _v(b)
+        if is_input_a_sparse:                            # a [1, n_active, M, K]: row i goes with expert ids[i]
+            out = torch.stack([av[0, i] @ bv[0, e] for i, e in enumerate(ids)]).unsqueeze(0)            # [1, n_active, M, N]
+        else:                                            # a [1, 1, M, K] shared
+            out = torch.stack([av[0, 0] @ bv[0, e] for e in ids]).reshape(1, 1, 1, len(ids), av.shape[2], bv.shape[3])
+        return _r(out, "bf16")
+    m.sparse_matmul = sparse_matmul
 
     def fill_cache(cache, x, batch):
         cache.t[:, :, : x.shape[2]] = _v(x)
@@ -139,7 +170,7 @@ def install():
             return out
         return w
     for name in ("linear", "matmul", "add", "multiply", "silu", "softmax", "typecast", "rms_norm", "reshape", "transpose", "slice", "embedding",
-                 "fill_cache", "update_cache", "topk", "concat", "ge", "permute", "sum", "to_memory_config", "to_torch", "from_torch"):
+                 "fill_cache", "update_cache", "topk", "concat", "ge", "permute", "sum", "to_memory_config", "to_torch", "from_torch", "sparse_matmul", "to_layout"):
         setattr(m, name, recorded(name, getattr(m, name)))
     for holder, name in ((m.experimental, "paged_update_cache"), (m.transformer, "scaled_dot_product_attention"),
                          (m.transformer, "scaled_dot_product_attention_decode")):
