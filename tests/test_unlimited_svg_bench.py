@@ -53,3 +53,17 @@ def test_bench_without_the_flags_runs_all_the_layers_and_skips_prefill_timing(ti
     code, res = run_bench(tmp_path, tiny[1], monkeypatch, "--moe-decode", "sparse", "--variants", "static")
     assert code == 2 and "n_layers" in res["crash"]
     assert "prefill_seconds_first_then_second" not in res
+
+
+@pytest.mark.parametrize("warmup", ["-1", "-8"])
+def test_a_negative_warmup_is_refused_before_the_device_opens(tiny, tmp_path, monkeypatch, warmup):
+    opened = []
+    tt = sys.modules["ttnn"]
+    monkeypatch.setattr(tt, "open_device", lambda *a, **k: opened.append(1))
+    argv = ["bench_decode.py", "--weights", str(tiny[1]), "--cap", str(tmp_path / "none.pt"), "--out", str(tmp_path / "o.json"),
+            "--steps", "64", "--warmup", warmup]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as e:
+        bench_decode.main()
+    assert isinstance(e.value.code, str) and "warmup" in e.value.code        # a message, not a bare exit status
+    assert opened == [] and not (tmp_path / "o.json").exists()

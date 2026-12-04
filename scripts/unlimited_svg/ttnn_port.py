@@ -186,11 +186,19 @@ class UnlimitedSVGPort:
 
     # ---- state ------------------------------------------------------------------------------------------
     def reset(self):
+        """Empty the KV cache and go back to position 0. Once the cache buffers exist they are refilled with zeros in place and never replaced: a
+        captured trace holds the addresses of the buffers it was captured on, so a new set of buffers would leave the trace replaying against the
+        previous prompt's cache (and, on a device, against freed memory). The same trace keeps serving the next prompt after `prefill`."""
         ttnn = _ttnn()
         z = torch.zeros(1, NH, self.max_len, HD).bfloat16()
-        mk = lambda: ttnn.from_torch(z, device=self.dev, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # noqa: E731
-        self.kc = [mk() for _ in range(self.L)]
-        self.vc = [mk() for _ in range(self.L)]
+        if getattr(self, "kc", None) is None:
+            mk = lambda: ttnn.from_torch(z, device=self.dev, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # noqa: E731
+            self.kc = [mk() for _ in range(self.L)]
+            self.vc = [mk() for _ in range(self.L)]
+        else:
+            zeros = ttnn.from_torch(z, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)            # one host tensor, copied into every buffer
+            for t in self.kc + self.vc:
+                ttnn.copy_host_to_device_tensor(zeros, t)
         self.pos = 0
 
     # ---- small ops --------------------------------------------------------------------------------------
@@ -500,9 +508,15 @@ class UnlimitedSVGPort:
 
     def enable_trace(self):
         """Compile the step once, then capture it as a trace on the persistent input tensors. Call after `prefill` (the compile run writes one stale cache row
-        at the current position, which the real step at that position overwrites before reading). The device needs a trace region (open_device(trace_region_size=...))."""
+        at the current position, which the real step at that position overwrites before reading). Refused when the cache is full. Calling it again
+        releases the previous trace first. `reset` keeps the trace valid, so one capture serves any number of prompts. The device needs a trace region (open_device(trace_region_size=...))."""
         ttnn = _ttnn()
         self._need_static()
+        if self.pos >= self.max_len:                       # the compile run writes one cache row at `pos`, which would be out of range
+            raise ValueError("KV cache is full")
+        if self.trace_id is not None:                      # a second capture must not leave the first one allocated in the trace region
+            ttnn.release_trace(self.dev, self.trace_id)
+            self.trace_id = None
         self._set_inputs(0, self.pos)
         self._graph()
         ttnn.synchronize_device(self.dev)

@@ -156,7 +156,7 @@ def install():
 
     # ---- a recorded "trace": ops run as usual while recording and are put on a tape; replay runs the tape again on the current contents of the
     # input tensors. While recording, a read back or an upload raises, as a real capture would not allow it.
-    state = {"cap": False, "tape": []}
+    state = {"cap": False, "tape": [], "tapes": {}, "next_id": 1, "log": []}      # tapes: live trace id -> its tape; log: ("capture"|"release", id)
     forbidden_on_device = {"to_torch"}
 
     def recorded(name, fn):
@@ -178,16 +178,30 @@ def install():
 
     def begin_trace_capture(dev, cq_id=0):
         state["cap"], state["tape"] = True, []
-        return 1
+        tid = state["next_id"]
+        state["next_id"] += 1
+        state["log"].append(("capture", tid))
+        return tid
     m.begin_trace_capture = begin_trace_capture
 
     def end_trace_capture(dev, tid, cq_id=0):
         state["cap"] = False
+        state["tapes"][tid] = state["tape"]                 # the trace stays allocated until it is released
     m.end_trace_capture = end_trace_capture
+
+    def release_trace(dev, tid):
+        if tid not in state["tapes"]:
+            raise RuntimeError(f"trace {tid} is not live")
+        del state["tapes"][tid]
+        state["log"].append(("release", tid))
+    m.release_trace = release_trace
+    m.live_traces = lambda: sorted(state["tapes"])           # the stand-in's own view of allocated traces, for tests
 
     def execute_trace(dev, tid, cq_id=0, blocking=True):
         assert not state["cap"]
-        for fn, a, k, out in state["tape"]:
+        if tid not in state["tapes"]:
+            raise RuntimeError(f"trace {tid} is not live")
+        for fn, a, k, out in state["tapes"][tid]:
             r = fn(*a, **k)
             for o, n in zip(out if isinstance(out, tuple) else (out,), r if isinstance(r, tuple) else (r,)):
                 if isinstance(o, FakeTensor):

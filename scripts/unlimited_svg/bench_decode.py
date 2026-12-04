@@ -54,6 +54,8 @@ def main():
     ap.add_argument("--layers", type=int, default=12, help="build only the first N layers (timing only; the outputs are not the model's)")
     ap.add_argument("--prefill-timing", action="store_true", help="time a first and a second prefill in one process")
     a = ap.parse_args()
+    if a.warmup < 0:
+        sys.exit("--warmup must not be negative (a negative count would take the median over the wrong steps)")
     if a.steps - a.warmup < 32:
         sys.exit("steps minus warmup must be at least 32 (the median needs 32 measured steps)")
     res = {"config": vars(a), "variants": {}}

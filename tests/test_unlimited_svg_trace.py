@@ -143,3 +143,59 @@ def test_sparse_router_returns_the_host_routers_experts_and_weights(tiny):
     want = dict(zip(ids[0].tolist(), w[0].tolist()))
     assert got.keys() == want.keys()
     assert all(abs(got[k] - want[k]) <= 0.01 * want[k] + 1e-6 for k in want)       # weights are the bf16 top-k values: within bf16 rounding
+
+
+# ---- a traced port serving several prompts (the server calls reset for every request) -------------------------------------------------------
+def prompt_embeds(seed, n):
+    g = torch.Generator().manual_seed(seed)
+    return (torch.randn(n, TINY["H"], generator=g) * 0.5).bfloat16()
+
+
+@pytest.mark.parametrize("mode", ["dense", "sparse"])
+def test_a_second_prompt_through_one_traced_port_equals_the_host_router_decode(tiny, mode):
+    """reset must leave the captured trace reading the cache that the next prefill fills: the trace holds the cache buffers it was captured on."""
+    W, path = tiny
+    first, second = prompt_embeds(11, 37), prompt_embeds(12, 23)         # different prompts and lengths
+    port = build(path, moe_decode=mode)
+    port.prefill(first)
+    port.enable_trace()
+    for t in TOKENS[:3]:
+        port.decode_static(t, traced=True)
+    port.reset()
+    port.prefill(second)                                                 # no enable_trace again: the same trace serves the next request
+    ref = build(path)
+    ref.prefill(second)
+    for t in TOKENS:
+        assert _cos(ref.decode(t), port.decode_static(t, traced=True)) > 0.9999, f"token {t} of the second prompt"
+
+
+def test_reset_clears_the_cache_in_the_buffers_the_trace_reads(tiny):
+    W, path = tiny
+    port = prefilled(path, moe_decode="sparse")
+    port.enable_trace()
+    before = [id(t) for t in port.kc + port.vc]
+    port.reset()
+    assert [id(t) for t in port.kc + port.vc] == before                  # the same buffers, refilled
+    assert all(float(t.t.abs().sum()) == 0.0 for t in port.kc + port.vc) and port.pos == 0
+
+
+def test_enabling_the_trace_again_releases_the_first_one(tiny):
+    W, path = tiny
+    tt = sys.modules["ttnn"]
+    port = prefilled(path, moe_decode="sparse")
+    port.enable_trace()
+    first = port.trace_id
+    port.enable_trace()
+    assert port.trace_id != first
+    assert tt.live_traces() == [port.trace_id]                           # one trace allocated, not two
+    assert port.decode_static(5, traced=True).shape                      # the new one runs
+
+
+def test_enabling_the_trace_on_a_full_cache_is_refused_before_capturing(tiny):
+    W, path = tiny
+    tt = sys.modules["ttnn"]
+    port = build(path, moe_decode="sparse")                              # max_len 128
+    port.prefill(prompt_embeds(13, 128))                                 # fills every position
+    with pytest.raises(ValueError, match="full"):
+        port.enable_trace()
+    assert tt.live_traces() == [] and port.trace_id is None

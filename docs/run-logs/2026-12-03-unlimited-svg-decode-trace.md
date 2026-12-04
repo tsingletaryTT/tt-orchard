@@ -90,3 +90,13 @@ Cuts that are not op-count, and likely larger:
 - A larger `in0_block_w` in the `sparse_matmul` program configuration (1 now, as in the op's own tests): the routed experts are 41 MB a layer, 0.45 GB a step, 3.3 ms at 136 GB/s.
 - Lower precision for weights: bfp8 halves the bytes. The earlier bfp8-expert prefill run failed the logits threshold (prefill logits cosine 0.98853 against 0.995 on the shapes capture), so this needs its own accuracy check against the capture's 48 tokens and is the operator's call.
 One profile of the traced step with per-op device times (`tt-perf-report` on the profiler output) would rank these directly and replace the averages above.
+
+## Decision and next step
+65 tok/s traced is enough for the package, and the op-count cuts above are worth about 6 percent, so none of them (the weighted-sum matmul, the joint rope, the lm head configuration, `in0_block_w`) is being built now. The next step, if more speed is wanted later, is one per-op profile of the traced sparse step (device time per op, for example with `tt-perf-report` on the profiler output). It would replace the per-op averages above with measured costs and rank the candidates directly.
+
+## Review fixes after the first Copilot review of PR 911
+- `reset` replaced the KV cache buffers while a captured trace kept the old ones, so after `reset` and a new `prefill` a traced replay read the previous prompt's cache (stand-in: logits cosine 0.52 against the host-router decode on the second prompt). `reset` now refills the existing buffers with zeros in place, so one trace serves every prompt, which is what a server that resets for every request needs.
+- `enable_trace` released nothing when called again, so each capture left the earlier trace allocated. It now releases the previous trace first, and refuses a full cache before it compiles or captures (the compile run writes a cache row at the current position).
+- `bench_decode.py` refuses a negative `--warmup` before it opens the device.
+Effect on the numbers: none expected. The captured graph, the ops in a step and the buffers' sizes are the same, so the step times, the layer sweep and the prefill timings above stand; they were not re-measured. In the benchmark each variant already called `reset` and then `enable_trace` once, so it never ran a trace across a reset.
+
