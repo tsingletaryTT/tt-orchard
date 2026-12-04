@@ -60,6 +60,7 @@ script makes it with one mkdir just before the first write, so of two runs on on
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -80,6 +81,10 @@ GB = 1e9
 DEFAULT_LAYERS = 8
 DEFAULT_MAX_GB = 14.0
 HC_COUNT = 4
+# The class a franken is written for. `qwen4_exp_text` is transformers 5.19.0 (every layer builds experts, so the dense shim is used).
+# `qwen4_text` is the dense class of transformers PR 51678 (main from 2026-12-03, in no release): it builds the dense block itself, so
+# the shim is not used and a plain `from_pretrained` loads the checkpoint.
+TARGETS = {"qwen4_exp": ("qwen4_exp_text", "Qwen4ExpForCausalLM"), "qwen4_text": ("qwen4_text", "Qwen4ForCausalLM")}
 INDEXER_RATIO = 4
 MAX_CONFIG_BYTES = 1 << 20
 MAX_CARD_BYTES = 4 << 20          # the base's README.md is read up to this size (a Qwen card is tens of kilobytes)
@@ -151,7 +156,7 @@ def helpers():
     return mc, qd
 
 
-def import_stack():
+def import_stack(target: str = "qwen4_exp"):
     try:
         import torch
         import transformers
@@ -159,8 +164,43 @@ def import_stack():
     except ImportError as exc:
         print(f"make_franken: {exc}", file=sys.stderr)
         raise SystemExit(4)
-    from transformers.models.qwen4_exp import modeling_qwen4_exp  # noqa: F401
+    if target == "qwen4_text":
+        if not hasattr(transformers, "Qwen4ForCausalLM"):
+            print(f"make_franken: transformers {transformers.__version__} has no Qwen4ForCausalLM; --target qwen4_text needs a build of "
+                  "main from 2026-12-03 or later (scripts/reference_venv.py with a git spec)", file=sys.stderr)
+            raise SystemExit(4)
+    else:
+        from transformers.models.qwen4_exp import modeling_qwen4_exp  # noqa: F401
     return torch, transformers
+
+
+def target_of(cfg: dict) -> str:
+    """The target a config was written for, from its model_type."""
+    for name, (model_type, _cls) in TARGETS.items():
+        if cfg.get("model_type") == model_type:
+            return name
+    raise FrankenRefused(f"model_type {cfg.get('model_type')!r} is not one of {', '.join(t[0] for t in TARGETS.values())}")
+
+
+def model_class(transformers, cfg: dict):
+    """(class, uses the dense shim) for a franken config."""
+    target = target_of(cfg)
+    return getattr(transformers, TARGETS[target][1]), target == "qwen4_exp"
+
+
+def prepared_config(transformers, qd, cfg: dict):
+    """The config object: through the dense shim for qwen4_exp, built directly for qwen4_text."""
+    return qd.prepare_config(transformers, cfg) if target_of(cfg) == "qwen4_exp" else transformers.AutoConfig.for_model(**cfg)
+
+
+@contextlib.contextmanager
+def dense_context(qd, cfg: dict):
+    """The shim's dense_layers() for qwen4_exp, nothing for qwen4_text."""
+    if target_of(cfg) == "qwen4_exp":
+        with qd.dense_layers():
+            yield
+    else:
+        yield
 
 
 # ---- the base snapshot ------------------------------------------------------------------------------------------------------------
@@ -234,14 +274,17 @@ def parse_sets(items) -> dict:
     return out
 
 
-def franken_config(text: dict, layers: int, *, dtype: str, sets: dict | None = None) -> dict:
-    """The raw `qwen4_exp_text` config of the franken. Widths come from the base; the Qwen4 parts follow the public reading."""
+def franken_config(text: dict, layers: int, *, dtype: str, sets: dict | None = None, target: str = "qwen4_exp") -> dict:
+    """The raw config of the franken (`qwen4_exp_text`, or `qwen4_text` with target `qwen4_text`). Widths come from the base; the Qwen4
+    parts follow the public reading. A `qwen4_text` config has no `full_attention_interval` and no per-layer embedding key."""
+    if target not in TARGETS:
+        raise FrankenRefused(f"--target is one of {', '.join(TARGETS)}")
     sets = dict(sets or {})
     gate = GATE_NAMES.get(text.get("output_gate_type") or "swish")
     if gate is None:
         raise FrankenRefused(f"the base's output_gate_type {text.get('output_gate_type')!r} is not one Qwen4Exp supports")
     cfg = {
-        "model_type": "qwen4_exp_text", "architectures": ["Qwen4ExpForCausalLM"], "dtype": dtype,
+        "model_type": TARGETS[target][0], "architectures": [TARGETS[target][1]], "dtype": dtype,
         "hidden_size": text["hidden_size"], "intermediate_size": text["intermediate_size"], "vocab_size": text["vocab_size"],
         "num_hidden_layers": layers, "num_attention_heads": text["num_attention_heads"], "num_key_value_heads": text["num_key_value_heads"],
         "head_dim": text["head_dim"], "linear_num_key_heads": text["linear_num_key_heads"], "linear_num_value_heads": text["linear_num_value_heads"],
@@ -261,16 +304,19 @@ def franken_config(text: dict, layers: int, *, dtype: str, sets: dict | None = N
         # indexed_attention), and stage 0 compares layer_types as a deciding key.
         "layer_types": check_layers(text, layers),
     }
+    if target == "qwen4_text":
+        cfg.pop("full_attention_interval")
+        cfg.pop("ple_layer_ids")
     if cfg["indexer_budget"] % INDEXER_RATIO:
         raise FrankenRefused(f"indexer_budget must be a multiple of {INDEXER_RATIO}")
     return {k: v for k, v in cfg.items() if v is not None or k in ("pad_token_id",)}
 
 
 def build_meta_model(torch, transformers, qd, cfg: dict):
-    config = qd.prepare_config(transformers, cfg)
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
-    with torch.device("meta"), qd.dense_layers():
-        return Qwen4ExpForCausalLM(config)
+    config = prepared_config(transformers, qd, cfg)
+    cls, _shim = model_class(transformers, cfg)
+    with torch.device("meta"), dense_context(qd, cfg):
+        return cls(config)
 
 
 # ---- the tensors ------------------------------------------------------------------------------------------------------------------
@@ -544,7 +590,8 @@ def model_card(cfg: dict, args, snapshot: Path, indexer_dir, base_license: str |
         "This is a test checkpoint written by tt-orchard's `scripts/tiny_qwen4/make_franken.py`. It is not a Qwen4 release and was not "
         "trained.", "",
         f"It carries the first {layers} layers of Qwen3.8-27B (the embedding, those layers, the final norm and the output head) in the dense "
-        "`qwen4_exp` layout that transformers' `Qwen4ExpForCausalLM` loads with tt-orchard's dense-layer shim. " + hc, "",
+        + (f"`{target_of(cfg)}` layout that transformers' `{TARGETS[target_of(cfg)][1]}` loads" +
+           (" with tt-orchard's dense-layer shim. " if target_of(cfg) == "qwen4_exp" else " directly. ") + hc), "",
         "## Source and options", "",
         f"- Base: {source_line(snapshot)}",
         f"- Layers: the first {layers} layers, 3 linear-attention layers then 1 full-attention layer (`layer_types` in config.json)",
@@ -588,7 +635,7 @@ def inventory(out: Path) -> dict:
 def write_manifest(out: Path, cfg: dict, args, snapshot: Path, indexer_dir, prov: dict, layer_types: list[str], estimate: int, proofs=None,
                    decode=None) -> dict:
     manifest = {
-        "kind": "qwen4-franken", "provisional": "built from public readings of an unreleased model; see the design note",
+        "kind": "qwen4-franken", "target": target_of(cfg), "provisional": "built from public readings of an unreleased model; see the design note",
         "layers": cfg["num_hidden_layers"], "layer_types": layer_types, "seed": args.seed, "dtype": cfg["dtype"], "hc_sigma": args.hc_sigma,
         "sources": {"base_snapshot": snapshot.name, "base_repo_dir": snapshot.parent.parent.name,
                     "indexers": None if indexer_dir is None else {"repo_dir": Path(indexer_dir).parent.parent.name, "snapshot": Path(indexer_dir).name}},
@@ -597,7 +644,7 @@ def write_manifest(out: Path, cfg: dict, args, snapshot: Path, indexer_dir, prov
         "seeded": ("hyper-connection weights drawn from N(0, hc_sigma^2)" if args.hc_sigma > 0 else None),
         "indexers": ("the higa2515 release's q_proj, k_proj, q_norm and k_block_norm (the mapping is unverified past the budget)"
                      if indexer_dir else "seeded random (N(0, 0.02)) projections and zero norm weights"),
-        "not_carried": ["visual tower", "mtp head (transformers' Qwen4Exp has none)", "per-layer embedding and n-gram table (ple_layer_ids is empty)"],
+        "not_carried": ["visual tower", "mtp head (the transformers class has none, or ignores it on load)", "per-layer embedding and n-gram table (ple_layer_ids is empty)"],
         "tensor_counts": prov, "estimated_bytes": estimate, "config": cfg,
         "versions": {"python": platform.python_version(), "torch": args.versions["torch"], "transformers": args.versions["transformers"]},
         "files": inventory(out), "proofs": proofs, "reference_decode": ({k: v for k, v in decode.items() if k != "teacher_forced"} if decode else decode),
@@ -715,10 +762,10 @@ def load_franken(torch, transformers, qd, out: Path, budget: int | None = None):
     if budget is not None:
         raw = dict(raw, indexer_budget=budget)
     dtype = getattr(torch, raw["dtype"])
-    config = qd.prepare_config(transformers, raw)
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
-    with qd.dense_layers():
-        model = Qwen4ExpForCausalLM.from_pretrained(str(out), config=config, dtype=dtype)
+    config = prepared_config(transformers, qd, raw)
+    cls, _shim = model_class(transformers, raw)
+    with dense_context(qd, raw):
+        model = cls.from_pretrained(str(out), config=config, dtype=dtype)
     return model.eval()
 
 
@@ -872,7 +919,7 @@ def claim_output_dir(out: Path) -> None:
 
 def make(args) -> int:
     mc, qd = helpers()
-    torch, transformers = import_stack()
+    torch, transformers = import_stack(args.target)
     args.versions = {"torch": torch.__version__, "transformers": transformers.__version__}
     snapshot = Path(args.base_snapshot) if args.base_snapshot else default_snapshot()
     if not snapshot.is_dir():
@@ -883,7 +930,7 @@ def make(args) -> int:
         raise FrankenRefused("--dtype is bfloat16 or float32")
     if not (0.0 <= args.hc_sigma <= 1.0):          # also refuses nan, which compares false with everything
         raise FrankenRefused("--hc-sigma must be a number between 0 and 1")
-    cfg = franken_config(text, args.layers, dtype=args.dtype, sets=parse_sets(args.set))
+    cfg = franken_config(text, args.layers, dtype=args.dtype, sets=parse_sets(args.set), target=args.target)
     out = mc.check_output_dir(Path(args.out))
     if os.path.lexists(out):          # check_output_dir accepts an empty directory; this script claims a new one (see claim_output_dir)
         raise FrankenRefused(f"{out} exists; give a new directory, which this script makes itself")
@@ -946,6 +993,9 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--layers", type=int, default=DEFAULT_LAYERS)
     ap.add_argument("--dtype", default="bfloat16")
+    ap.add_argument("--target", default="qwen4_exp", choices=sorted(TARGETS),
+                    help="qwen4_exp (transformers 5.19.0, with the dense shim; the default) or qwen4_text (the dense class of transformers "
+                         "PR 51678, main from 2026-12-03 or later; no shim)")
     ap.add_argument("--hc-sigma", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--base-snapshot")

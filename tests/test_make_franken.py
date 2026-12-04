@@ -885,3 +885,83 @@ def test_a_sparse_bf16_run_records_the_all_selected_tolerance_from_the_all_selec
     assert big_sel != big_conf                          # the two models' largest logits differ, so the test can tell the two rules apart
     assert sel["tolerance"] == pytest.approx(mf.PROOF_BF16_REL_TOL * big_sel)
     assert conf["tolerance"] == pytest.approx(mf.PROOF_BF16_REL_TOL * big_conf)
+
+
+# ---- --target qwen4_text: the dense class of transformers PR 51678 (main from 2026-12-03, in no release) --------------------------
+
+def _pr_python():
+    """An interpreter whose transformers has Qwen4ForCausalLM and a torch that accepts the indexer's int32 scatter index
+    (ORCHARD_QWEN4_PR_PYTHON, else ORCHARD_REFERENCE_PYTHON), or None."""
+    code = ("import torch, transformers; transformers.Qwen4ForCausalLM; "
+            "torch.zeros(2, 3, dtype=torch.bool).scatter(-1, torch.zeros(2, 1, dtype=torch.int32), True)")
+    for c in (os.environ.get("ORCHARD_QWEN4_PR_PYTHON"), os.environ.get("ORCHARD_REFERENCE_PYTHON")):
+        if c and os.path.exists(c) and subprocess.run([c, "-c", code], capture_output=True).returncode == 0:
+            return c
+    return None
+
+
+PR_PY = _pr_python()
+needs_pr_class = pytest.mark.skipif(PR_PY is None, reason=(
+    "SKIPPED: no interpreter whose transformers has Qwen4ForCausalLM (main from 2026-12-03; set ORCHARD_QWEN4_PR_PYTHON), so the "
+    "qwen4_text franken was not run"))
+
+
+def run_pr(base, out, *extra, layers=4, dtype="float32"):
+    r = subprocess.run([PR_PY, str(SCRIPT), "--out", str(out), "--base-snapshot", str(base), "--layers", str(layers), "--dtype", dtype,
+                        "--max-gb", "1", "--target", "qwen4_text", *extra], capture_output=True, text=True)
+    LAST["err"] = r.stderr
+    return r.returncode
+
+
+def test_the_qwen4_text_config_has_the_prs_model_type_and_no_exp_only_key(base_snapshot):
+    text = mf.read_base_text_config(base_snapshot)
+    cfg = mf.franken_config(text, 4, dtype="float32", target="qwen4_text")
+    assert cfg["model_type"] == "qwen4_text" and cfg["architectures"] == ["Qwen4ForCausalLM"]
+    assert "full_attention_interval" not in cfg and "ple_layer_ids" not in cfg
+    assert cfg["layer_types"] == ["linear_attention"] * 3 + ["full_attention"]          # the base's own entries; the PR's config renames them
+    exp = mf.franken_config(text, 4, dtype="float32")
+    assert exp["model_type"] == "qwen4_exp_text" and exp["full_attention_interval"] == 4 and exp["ple_layer_ids"] == []
+    assert {k: v for k, v in exp.items() if k not in ("model_type", "architectures", "full_attention_interval", "ple_layer_ids")} == \
+        {k: v for k, v in cfg.items() if k not in ("model_type", "architectures")}
+
+
+def test_an_unknown_target_is_refused(base_snapshot):
+    with pytest.raises(mf.FrankenRefused, match="target"):
+        mf.franken_config(mf.read_base_text_config(base_snapshot), 4, dtype="float32", target="qwen5")
+    with pytest.raises(mf.FrankenRefused, match="model_type"):
+        mf.target_of({"model_type": "qwen3_5_text"})
+
+
+def test_qwen4_text_without_the_class_exits_4_and_names_the_fix(base_snapshot, tmp_path):
+    """The system interpreter here has transformers 5.19.0, which has no Qwen4ForCausalLM."""
+    if hasattr(transformers, "Qwen4ForCausalLM"):
+        pytest.skip("this transformers already has Qwen4ForCausalLM")
+    r = subprocess.run([sys.executable, str(SCRIPT), "--out", str(tmp_path / "x"), "--base-snapshot", str(base_snapshot), "--layers", "4",
+                        "--max-gb", "1", "--target", "qwen4_text"], capture_output=True, text=True)
+    assert r.returncode == 4 and "reference_venv.py" in r.stderr and not (tmp_path / "x").exists(), r.stderr
+
+
+@needs_pr_class
+def test_the_qwen4_text_franken_loads_without_the_shim_and_reproduces_the_base_in_float32(base_snapshot, tmp_path):
+    """The claim that removes the dense shim for the franken: the checkpoint loads under the PR's dense class and computes the base."""
+    out = tmp_path / "pr32"
+    assert run_pr(base_snapshot, out, "--prove") == 0, LAST["err"][-1500:]
+    p = proofs_of(out)
+    assert p["identity_holds"] is True and p["against_base"]["max_abs_diff"] <= 5e-5
+    assert p["against_base"]["top1_equal_all"] is True and p["deterministic"] is True
+    man = json.loads((out / "franken-manifest.json").read_text())
+    assert man["target"] == "qwen4_text" and man["config"]["model_type"] == "qwen4_text"
+    assert "`qwen4_text` layout" in (out / "README.md").read_text() and "shim" not in (out / "README.md").read_text()
+    code = ("import sys,json;from transformers import Qwen4ForCausalLM;m,info=Qwen4ForCausalLM.from_pretrained(sys.stdin.readline().strip(),"
+            "output_loading_info=True);print(json.dumps({k:sorted(v) for k,v in info.items() if k in ('missing_keys','unexpected_keys','mismatched_keys')}))")
+    done = subprocess.run([PR_PY, "-c", code], input=str(out) + "\n", capture_output=True, text=True)
+    assert done.returncode == 0 and json.loads(done.stdout.strip().splitlines()[-1]) == {
+        "missing_keys": [], "unexpected_keys": [], "mismatched_keys": []}, (done.stdout[-500:], done.stderr[-500:])
+
+
+@needs_pr_class
+def test_the_qwen4_text_franken_indexer_proof_holds_with_a_small_budget(base_snapshot, tmp_path):
+    out = tmp_path / "pridx"
+    assert run_pr(base_snapshot, out, "--prove", "--set", "indexer_budget=64") == 0, LAST["err"][-1500:]
+    idx = proofs_of(out)["indexer"]
+    assert idx["all_selected_equals_base"] is True and idx["narrow_differs"] is True
