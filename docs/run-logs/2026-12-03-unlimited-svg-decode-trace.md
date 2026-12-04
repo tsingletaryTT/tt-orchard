@@ -16,7 +16,7 @@ Each variant started from its own prefill of the capture's embeddings and decode
 | `traced` | 0.051 s | 19.6 | 0.048 to 0.066 s | 48 of 48 | 0.9946 |
 
 Traced logits equal untraced static logits on the first 8 steps (cosine 1.0, `torch.equal` true). The first static step took 25 s (kernel compilation); the first traced steps took 0.05 to 0.07 s. Weight load took 65 s (stacked experts included).
-The static form is 3.0 times faster than the host-router decode and the trace adds 1.8 times on top, 5.4 times in all. The traced run also has the narrowest spread (0.048 to 0.066 s), so the host round trips were the main source of the variation between steps.
+The static form is 3.0 times faster than the host-router decode and the trace adds 1.8 times on top, 5.4 times in all. The traced run also has the narrowest spread (0.048 to 0.066 s), which fits host-side work being the source of the step-to-step variation (the host was also loaded).
 
 ## Reading the number
 The dense step reads about 4.8 GB of expert weights per token plus about 0.5 GB of the rest. At 0.051 s that is roughly 100 GB/s, well under what the DRAM can deliver, so the traced step is limited by something other than weight traffic. Candidates, none tested: the default program configuration of the 64-batch matmuls (MiniCPM3's per-head batched matmuls were about ten times faster with an explicit one-batch-per-core configuration), the fp32 elementwise and reduction ops on the 64 expert outputs, and the lm head (330 MB). A step profile would say which.
