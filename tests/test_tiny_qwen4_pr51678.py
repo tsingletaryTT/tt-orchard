@@ -249,3 +249,111 @@ def test_a_pr_family_without_the_class_in_transformers_is_refused_naming_the_fix
             "try:\n    m.build_model(None,t,cfg,1)\nexcept ValueError as e:\n    print(e)")
     done = subprocess.run([PY, "-c", code, str(SCRIPT)], capture_output=True, text=True)
     assert "has no Qwen4ForCausalLM" in done.stdout and "reference_venv.py" in done.stdout, (done.stdout, done.stderr)
+
+
+# ---- review of PR 912, round 1 ---------------------------------------------------------------------------------
+
+def test_an_explicit_indexer_budget_wins_over_the_width_preset_and_set_overrides():
+    """Copilot finding 1: the 27b preset (budget 2048) was applied after the explicit budget and overwrote it."""
+    assert mk.build_config("dense", 4, "27b", indexer_budget=8)["indexer_budget"] == 8
+    assert mk.build_config("dense", 4, "27b", {"indexer_budget": 64}, indexer_budget=8)["indexer_budget"] == 8
+    assert mk.build_config("dense", 4, "27b")["indexer_budget"] == 2048          # without the option the preset still applies
+
+
+def test_an_explicit_indexer_budget_is_checked_against_the_positions_of_the_config_it_lands_in():
+    """The 27b preset has 4096 positions, the tiny one 512; the bound is the final config's, not the tiny preset's."""
+    assert mk.build_config("dense", 4, "27b", indexer_budget=4096)["indexer_budget"] == 4096
+    with pytest.raises(ValueError, match="indexer-budget"):
+        mk.build_config("dense", 4, "27b", indexer_budget=4100)
+    with pytest.raises(ValueError, match="indexer-budget"):
+        mk.build_config("dense", 4, indexer_budget=516)
+
+
+def test_the_long_prompt_bound_uses_the_requested_generation_count():
+    """Copilot finding 2: the bound always reserved 32 tokens."""
+    cfg = mk.build_config("dense", 4, family="qwen4", indexer_budget=8)          # 512 positions
+    mk.check_long_prompt(cfg, 500, n_new=8)
+    mk.check_long_prompt(cfg, 480)                                              # the default is N_NEW
+    with pytest.raises(ValueError, match="40 generated"):
+        mk.check_long_prompt(cfg, 480, n_new=40)
+    with pytest.raises(ValueError, match="long-prompt"):
+        mk.check_long_prompt(cfg, 500)
+
+
+def test_make_passes_the_requested_n_new_to_the_long_prompt_check(tmp_path):
+    done = subprocess.run([sys.executable, str(SCRIPT), "--out", str(tmp_path / "x"), "--family", "qwen4", "--indexer-budget", "8",
+                           "--long-prompt", "480", "--n-new", "40", "--no-reference"], capture_output=True, text=True)
+    assert done.returncode == 2 and "long-prompt" in done.stderr and "40 generated" in done.stderr, (done.returncode, done.stderr[-500:])
+    assert not (tmp_path / "x").exists()
+
+
+def _module(budget=8, ratio=4, topk=True):
+    import types
+    attrs = {"token_budget": budget, "compress_ratio": ratio}
+    if topk:
+        attrs["block_topk"] = budget // ratio
+    return types.SimpleNamespace(**attrs)
+
+
+class _Model:
+    def __init__(self, *mods, other=None):
+        self.mods = list(mods) + ([other] if other is not None else [])
+
+    def modules(self):
+        return iter(self.mods)
+
+
+@pytest.mark.parametrize("topk", [True, False])
+def test_indexers_are_found_by_budget_and_ratio_whether_or_not_they_keep_block_topk(topk):
+    """Copilot finding 3. e5f7ee3 (the merge of PR 51678) keeps `block_topk`, `token_budget` and `compress_ratio`; the current default
+    branch (fe095140) keeps `token_budget` and `compress_ratio` and selects from the budget directly."""
+    import types
+    model = _Model(_module(topk=topk), _module(16, 4, topk=topk), other=types.SimpleNamespace(hidden_size=64))
+    assert len(mk.indexer_modules(model)) == 2
+
+
+def test_lifting_the_budget_sets_block_topk_only_where_the_module_has_it_and_restores_everything():
+    with_topk, without = _module(8, 4, True), _module(8, 4, False)
+    with mk.lifted_budget([with_topk, without], 40):
+        assert with_topk.token_budget == without.token_budget == 44 and with_topk.block_topk == 11
+        assert not hasattr(without, "block_topk")                              # nothing is added to a module that never had it
+    assert (with_topk.token_budget, with_topk.block_topk, without.token_budget) == (8, 2, 8) and not hasattr(without, "block_topk")
+    with pytest.raises(RuntimeError):
+        with mk.lifted_budget([with_topk], 40):
+            raise RuntimeError("forward failed")
+    assert (with_topk.token_budget, with_topk.block_topk) == (8, 2)
+
+
+def test_the_fixed_length_decode_helpers_exist_and_disable_eos_stopping():
+    ref = importlib.util.spec_from_file_location("reference_run_pr", REPO / "scripts" / "tiny_qwen4" / "reference_run.py")
+    mod = importlib.util.module_from_spec(ref)
+    ref.loader.exec_module(mod)
+    assert hasattr(mod, "cached_ids") and hasattr(mod, "uncached_ids")
+    src = (REPO / "scripts" / "tiny_qwen4" / "reference_run.py").read_text()
+    assert "min_new_tokens" not in src
+
+
+@needs_pr
+def test_a_token_equal_to_eos_does_not_make_the_cached_and_uncached_decodes_differ(dense_pr):
+    """Copilot finding 4. `min_new_tokens` suppressed EOS in the cached decode only, so a prompt whose next token is the EOS id
+    reported a cache mismatch. Here the EOS id is set to the token the model emits first."""
+    code = r"""
+import sys, json, importlib.util, torch, transformers
+snap = sys.argv[1]
+def load(name, path):
+    s = importlib.util.spec_from_file_location(name, path); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); return m
+repo = sys.argv[2]
+rr = load("rr", repo + "/scripts/tiny_qwen4/reference_run.py")
+gate = load("gate", repo + "/orchard/skills/reference-gate-templates/reference_gate.py")
+model, load_report = gate.load_model(torch, transformers, __import__("pathlib").Path(snap))
+ids = json.loads(open(snap + "/prompts.json").read())["prompts"][0]
+plain = rr.uncached_ids(torch, model, ids, 6)
+model.generation_config.eos_token_id = plain[0]
+model.config.eos_token_id = plain[0]
+cached = rr.cached_ids(torch, model, ids, 6)
+print(json.dumps({"plain": plain, "cached": cached}))
+"""
+    done = subprocess.run([PY, "-c", code, str(dense_pr), str(REPO)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-1500:]
+    got = json.loads(done.stdout.strip().splitlines()[-1])
+    assert len(got["cached"]) == 6 and got["cached"] == got["plain"], got

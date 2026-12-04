@@ -274,12 +274,6 @@ def build_config(variant: str, layers: int = 4, width: str = "tiny", overrides: 
             cfg["ple_layer_ids"] = []
     elif not ple:
         cfg["ple_layer_ids"] = []
-    if indexer_budget is not None:
-        ratio = cfg["indexer_compress_ratio"]
-        if not whole_number(indexer_budget) or indexer_budget % ratio or indexer_budget > cfg["max_position_embeddings"]:
-            raise ValueError(f"--indexer-budget must be a positive whole number divisible by the compress ratio {ratio} and at most "
-                             f"max_position_embeddings ({cfg['max_position_embeddings']}); got {indexer_budget!r}")
-        cfg["indexer_budget"] = indexer_budget
     if variant == "dense":
         cfg.update(DENSE_FFN)
     elif variant == "moe":
@@ -289,6 +283,14 @@ def build_config(variant: str, layers: int = 4, width: str = "tiny", overrides: 
     overrides = check_overrides(cfg, overrides)
     cfg.update({k: v for k, v in WIDTH_PRESETS[width].items() if k in cfg})
     cfg.update(overrides)
+    if indexer_budget is not None:
+        # Applied after the preset and `--set`, so an explicit budget wins over both, and checked against the positions of the config it
+        # lands in (the 27b preset has 4096, the tiny one 512).
+        ratio = cfg["indexer_compress_ratio"]
+        if not whole_number(indexer_budget) or indexer_budget % ratio or indexer_budget > cfg["max_position_embeddings"]:
+            raise ValueError(f"--indexer-budget must be a positive whole number divisible by the compress ratio {ratio} and at most "
+                             f"max_position_embeddings ({cfg['max_position_embeddings']}); got {indexer_budget!r}")
+        cfg["indexer_budget"] = indexer_budget
     if width != "tiny" or overrides:
         check_widths(cfg)
     return cfg
@@ -337,15 +339,15 @@ def make_prompts(seed: int, long_prompt: int | None = None) -> list[list[int]]:
     return [[rng.randrange(FIRST_BYTE_ID, FIRST_BYTE_ID + 256) for _ in range(n)] for n in lengths]
 
 
-def check_long_prompt(cfg: dict, long_prompt) -> None:
+def check_long_prompt(cfg: dict, long_prompt, n_new: int = N_NEW) -> None:
     """ValueError unless the long prompt is longer than LONG_PROMPT_FACTOR indexer budgets. A shorter one may fit inside the budget,
     where the indexer keeps every block and cannot change the output (issue 638)."""
     if long_prompt is None:
         return
     need = LONG_PROMPT_FACTOR * cfg["indexer_budget"]
-    if not whole_number(long_prompt) or long_prompt <= need or long_prompt + N_NEW > cfg["max_position_embeddings"]:
+    if not whole_number(long_prompt) or long_prompt <= need or long_prompt + n_new > cfg["max_position_embeddings"]:
         raise ValueError(f"--long-prompt must be a whole number above {LONG_PROMPT_FACTOR} x the indexer budget ({need}) and, with "
-                         f"{N_NEW} generated tokens, within max_position_embeddings ({cfg['max_position_embeddings']}); got {long_prompt!r}")
+                         f"{n_new} generated tokens, within max_position_embeddings ({cfg['max_position_embeddings']}); got {long_prompt!r}")
 
 
 def check_output_dir(out: Path) -> Path:
@@ -519,8 +521,28 @@ def layer_blocks(model) -> list[str]:
 
 
 def indexer_modules(model) -> list:
-    """The QSA indexer modules of a loaded model (one per indexed-attention layer); they carry `block_topk` and `token_budget`."""
-    return [m for m in model.modules() if hasattr(m, "block_topk") and hasattr(m, "token_budget") and hasattr(m, "compress_ratio")]
+    """The QSA indexer modules of a loaded model (one per indexed-attention layer). They are found by `token_budget` and `compress_ratio`,
+    which every transformers build of the PR keeps. `block_topk` is not required: transformers main at e5f7ee3 (the merge of PR 51678)
+    has it, and the default branch at fe095140 selects from `token_budget` directly and has dropped it."""
+    return [m for m in model.modules() if hasattr(m, "token_budget") and hasattr(m, "compress_ratio")]
+
+
+@contextlib.contextmanager
+def lifted_budget(mods, length: int):
+    """Inside the block every indexer's budget covers a prompt of `length` ids (so every block is kept). `block_topk` is set only on a
+    module that has it, and nothing is added to one that does not. The old values come back on exit, also when the block raises."""
+    saved = [(m, m.token_budget, getattr(m, "block_topk", None), hasattr(m, "block_topk")) for m in mods]
+    try:
+        for m in mods:      # the selection buffer of e5f7ee3 is sized from token_budget
+            m.token_budget = length + m.compress_ratio
+            if hasattr(m, "block_topk"):
+                m.block_topk = m.token_budget // m.compress_ratio
+        yield
+    finally:
+        for m, budget, topk, had in saved:
+            m.token_budget = budget
+            if had:
+                m.block_topk = topk
 
 
 def indexer_check(torch, model, prompts: list[list[int]]) -> dict:
@@ -532,15 +554,8 @@ def indexer_check(torch, model, prompts: list[list[int]]) -> dict:
     for ids in prompts:
         with torch.inference_mode():
             real = model(input_ids=torch.tensor([ids], dtype=torch.long), use_cache=False).logits[0, -1].float()
-            saved = [(m.token_budget, m.block_topk) for m in mods]
-            try:
-                for m in mods:      # a budget that covers the whole prompt; the selection buffer is sized from token_budget
-                    m.token_budget = len(ids) + m.compress_ratio
-                    m.block_topk = m.token_budget // m.compress_ratio
+            with lifted_budget(mods, len(ids)):
                 lifted = model(input_ids=torch.tensor([ids], dtype=torch.long), use_cache=False).logits[0, -1].float()
-            finally:
-                for m, (budget, topk) in zip(mods, saved):
-                    m.token_budget, m.block_topk = budget, topk
         diff = float((real - lifted).abs().max())
         out["per_prompt"].append({"length": len(ids), "max_abs_logit_diff_vs_all_blocks": round(diff, 6), "exercised": diff > 0})
     return out
@@ -642,7 +657,7 @@ def make(out: Path, variant: str, seed: int, layers: int, *, tokenizer: bool, re
          family: str = "qwen4_exp", indexer_budget: int | None = None, long_prompt: int | None = None, ple: bool = True) -> int:
     check_max_gb(max_gb)
     cfg = build_config(variant, layers, width, overrides, family=family, indexer_budget=indexer_budget, ple=ple)
-    check_long_prompt(cfg, long_prompt)
+    check_long_prompt(cfg, long_prompt, n_new)
     out = check_output_dir(out)
     torch, transformers = import_stack()
     estimate = estimate_bytes(torch, transformers, cfg, seed=seed, tokenizer=tokenizer)

@@ -10,7 +10,7 @@ Run it with the reference interpreter (torch and a transformers that has the cla
 
   * a forward pass without a cache: the logits have shape (1, length, vocab) and are finite;
   * a greedy decode of `--n-new` tokens, one full forward pass per token, no cache (what the stage 1 reference records);
-  * the same decode through `model.generate` with the key-value and state cache on;
+  * the same decode through `model.generate` with the key-value and state cache on and EOS stopping off, so both runs have `--n-new` ids;
   * whether the cached ids equal the uncached ids, and the first position where they differ (bf16 ties can differ; the report says so
     and does not call that a failure);
   * the indexer check of make_checkpoint.indexer_check: the largest logit change when every block is kept.
@@ -48,6 +48,28 @@ def first_difference(a: list, b: list):
     return None if len(a) == len(b) else min(len(a), len(b))
 
 
+def uncached_ids(torch, model, ids: list, n_new: int) -> list:
+    """`n_new` greedy ids, one full forward pass per token and no cache. An EOS id is an ordinary token here."""
+    seq = list(ids)
+    for _ in range(n_new):
+        with torch.inference_mode():
+            seq.append(int(torch.argmax(model(input_ids=torch.tensor([seq]), use_cache=False).logits[0, -1].float())))
+    return seq[len(ids):]
+
+
+def cached_ids(torch, model, ids: list, n_new: int) -> list:
+    """`n_new` greedy ids from `generate` with the cache on. EOS stopping is off, so a token equal to the EOS id is kept and the run has
+    the same length as the uncached loop. (A minimum-length option is not used: it suppresses EOS in the cached run only, which would make a
+    prompt whose next token is EOS report a cache mismatch.)"""
+    x = torch.tensor([ids], dtype=torch.long)
+    # `eos_token_id=None` as an argument turns EOS stopping off (checked on transformers e5f7ee3 and fe095140). Setting it to None on a
+    # copy of the generation config does not: generation falls back to the model config's id and stops at it.
+    with torch.inference_mode():
+        gen = model.generate(x, attention_mask=torch.ones_like(x), max_new_tokens=n_new, do_sample=False, use_cache=True,
+                             eos_token_id=None, pad_token_id=model.config.pad_token_id)
+    return gen[0, len(ids):].tolist()
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("snapshot")
@@ -81,15 +103,8 @@ def main(argv=None) -> int:
         if not (finite and shape_ok):
             print(f"reference_run: forward over {len(ids)} ids: shape {tuple(logits.shape)}, finite {finite}", file=sys.stderr)
             return 3
-        seq = list(ids)
-        for _ in range(args.n_new):
-            with torch.inference_mode():
-                seq.append(int(torch.argmax(model(input_ids=torch.tensor([seq]), use_cache=False).logits[0, -1].float())))
-        plain = seq[len(ids):]
-        with torch.inference_mode():
-            gen = model.generate(x, attention_mask=torch.ones_like(x), max_new_tokens=args.n_new, min_new_tokens=args.n_new, do_sample=False,
-                                 use_cache=True, pad_token_id=model.config.pad_token_id)
-        cached = gen[0, len(ids):].tolist()
+        plain = uncached_ids(torch, model, ids, args.n_new)
+        cached = cached_ids(torch, model, ids, args.n_new)
         report["prompts"].append({
             "length": len(ids), "logits_shape": list(logits.shape), "finite": finite,
             "uncached_ids": plain, "cached_ids": cached, "cached_equals_uncached": cached == plain,
