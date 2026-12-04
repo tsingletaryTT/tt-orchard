@@ -1828,3 +1828,61 @@ def test_a_start_up_that_is_not_cancelled_hands_its_close_function_to_the_lifesp
     closed = []
     sent = _lifespan(monkeypatch, lambda a: (lambda: closed.append("c")), "lifespan.startup", "lifespan.shutdown")
     assert [t for t, _ in sent] == ["lifespan.startup.complete", "lifespan.shutdown.complete"] and closed == ["c"]
+
+
+# ---- a lifespan task that is cancelled after start-up (review of PR 913, round 13) -----------------------------------------------------------
+
+def test_a_lifespan_cancelled_after_start_up_closes_the_device_once(monkeypatch):
+    """Cancelled while it waits for the shutdown message, the lifespan task used to end with the device still open."""
+    closed = []
+    monkeypatch.setattr(S, "startup", lambda a: (lambda: closed.append("c")))
+
+    async def go():
+        inbox, sent = asyncio.Queue(), []
+
+        async def receive():
+            return await inbox.get()
+
+        async def send(msg):
+            sent.append(msg["type"])
+        life = asyncio.ensure_future(S.app({"type": "lifespan"}, receive, send))
+        await inbox.put({"type": "lifespan.startup"})
+        for _ in range(200):
+            if "lifespan.startup.complete" in sent:
+                break
+            await asyncio.sleep(0.02)
+        life.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await life
+        return sent
+    sent = run_in_own_loop(go)
+    assert closed == ["c"] and "lifespan.shutdown.complete" not in sent
+
+
+def test_a_lifespan_cancelled_during_shutdown_does_not_close_the_device_a_second_time(monkeypatch):
+    closed, gate = [], threading.Event()
+
+    def close():
+        gate.wait(10)
+        closed.append("c")
+    monkeypatch.setattr(S, "startup", lambda a: close)
+
+    async def go():
+        inbox, sent = asyncio.Queue(), []
+
+        async def receive():
+            return await inbox.get()
+
+        async def send(msg):
+            sent.append(msg["type"])
+        life = asyncio.ensure_future(S.app({"type": "lifespan"}, receive, send))
+        await inbox.put({"type": "lifespan.startup"})
+        await inbox.put({"type": "lifespan.shutdown"})
+        await asyncio.sleep(0.3)                                  # the close is running in its thread and waits on the gate
+        life.cancel()
+        gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await life
+        await asyncio.sleep(0.3)
+    run_in_own_loop(go)
+    assert closed == ["c"], closed

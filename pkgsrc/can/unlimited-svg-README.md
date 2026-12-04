@@ -34,6 +34,7 @@ Runs on one Blackhole chip (p150, or one chip of a p300). Mesh 1x1.
 | Precision | bfloat16 on the chip and on the host |
 | Decoding | greedy; `temperature`, `top_p` and `seed` are checked and ignored |
 | License | MIT (model), Apache-2.0 (port, encoder and server) |
+| Boot check | not passed, issue 915: `tt-orchard can boot` of this bundle failed at start-up with the pinned `ttnn==0.80.0` wheel (see Limitations) |
 
 ## Intended use
 
@@ -54,7 +55,7 @@ Turning a logo, icon, chart, diagram or similar flat image into an editable SVG,
 tt serve <owner>/unlimited-svg-blackhole
 ```
 
-`tt serve` installs the bundle into its own Python 3.12 environment from pinned requirements (`ttnn==0.80.0` from PyPI) and downloads the [`baidu/Unlimited-SVG`](https://huggingface.co/baidu/Unlimited-SVG) weights at `b639846504cd82058351bd2db65da17c4a848b6c` into your Hugging Face cache (6.7 GB, one safetensors file; they are not in this repository). The server is ready when `/health` answers and its log shows `"event": "ready"`.
+`tt serve` installs the bundle into its own Python 3.12 environment from pinned requirements (`ttnn==0.80.0` from PyPI) and downloads the [`baidu/Unlimited-SVG`](https://huggingface.co/baidu/Unlimited-SVG) weights at `b639846504cd82058351bd2db65da17c4a848b6c` into your Hugging Face cache (6.7 GB, one safetensors file; they are not in this repository). The server is ready when `/health` answers and its log shows `"event": "ready"`. With the pinned `ttnn==0.80.0` wheel the server does not reach that point on the host it was tried on (issue 915, see Limitations).
 
 Without tt-cli: `tt-model serve <owner>/unlimited-svg-blackhole`. Without tt-model: run `bash install.sh`, then `bash run.sh` (it serves on 127.0.0.1, port 20190; `PORT` and `HOST` change that). The server needs one free chip: on a shared machine, lease it first.
 
@@ -91,7 +92,7 @@ A value above its maximum stops the server at start-up.
 
 ## Expected performance
 
-What was measured, and on what. Nothing here was measured through this bundle's own `run.sh`: the bundle has been staged and gated but not yet booted on a chip, and no decode rate through the server is stated, because none was measured.
+What was measured, and on what. The bundle itself has not booted: the boot check of the staged bundle failed at start-up with the pinned wheel (issue 915, see Limitations), so nothing here was measured through the bundle's own `run.sh` or its virtual environment. The one run through the server (section "Through the server" below) used this bundle's server, port and encoder files under the host's source build of ttnn.
 
 The first chip test of the decoder port (the host-router decode of the first version of the port; the decoder in this bundle is the sparse traced one described below) was run on one Blackhole chip with a test that compares it with Hugging Face CPU captures of the same images (bf16, greedy; settings: host router, bf16 experts, SDPA decode attention, context 2,048, `ttnn` 0.80.0). The test feeds the decoder the captured input embeddings, compares every layer's hidden state after prefill, and then runs 8 decode steps fed with the reference's own tokens.
 
@@ -127,21 +128,42 @@ The decoder as shipped. The server builds the port with `moe_decode="sparse"` an
 
 In that run, five prompts in a row through one port (four different images, the first repeated) each matched the capture's next token on 8 of 8 steps with a logits cosine of at least 0.992 (worst of each round 0.9923 to 0.9969), and the repeated prompt gave the same tokens as its first round. The traced and untraced steps agreed to a cosine of 1.0 on the first 8 logits.
 
-Caveats that decide how far to trust those numbers. They are decoder step times. A request through this server also pays the host image encoder first (tens of seconds on 8 threads; the figures taken so far, 52 to 62 s, were at a load average of 50 to 80), then the prefill and one capture. The first request after start-up also compiles kernels (the first static step took 1.8 s). The step time is for a short context; it was not measured near 8,192 positions. The lifecycle of the trace (`reset` with a trace live, `prefill` releasing it, a new capture after each prefill) ran on the chip in `reuse.json` on an earlier commit of the port than the commit in this bundle. The failure paths (a capture that raises, a release that raises, the port marking itself unusable) have not run on a chip. A trace region other than 256 MB, `max_len` other than 2,048 and bfp8 experts with the static step were not run. Expect about 15 to 16 ms per step for the decoder on a quiet host; the rate this server reports in `timings.decode_tok_s` includes the capture inside `decode_s`, and no figure from the server itself is stated here because none has been taken.
+Caveats that decide how far to trust those numbers. They are decoder step times. A request through this server also pays the host image encoder first (tens of seconds on 8 threads; the figures taken so far, 52 to 62 s, were at a load average of 50 to 80), then the prefill and one capture. The first request after start-up also compiles kernels (the first static step took 1.8 s). The step time is for a short context; it was not measured near 8,192 positions. The lifecycle of the trace (`reset` with a trace live, `prefill` releasing it, a new capture after each prefill) ran on the chip in `reuse.json` on an earlier commit of the port than the commit in this bundle. The failure paths (a capture that raises, a release that raises, the port marking itself unusable) have not run on a chip. A trace region other than 256 MB, `max_len` other than 2,048 and bfp8 experts with the static step were not run. Expect about 15 to 16 ms per step for the decoder on a quiet host. The figures from the server itself are in the next section.
+
+## Through the server
+
+One run, 2026-12-03, on board 0 with one chip. It ran this bundle's own server, port and encoder files under the host's source build of tt-metal (which reports ttnn 0.80.0). The bundle's virtual environment and `run.sh` were not used, because the bundle's start-up does not complete with the pinned wheel (issue 915). Host load average about 3. One request per image, four bring-up images (shapes, chart, icon, flow), in that order.
+
+The ready line reported: encoder load 0.7 s, decoder load 5.1 s, `max_len` 8,192, sparse, traced, trace region 256 MB.
+
+| measurement (server `timings`) | value |
+|---|---|
+| host image encoder (`encode_s`) | 11.0 to 11.5 s |
+| prefill (`prefill_s`) | 0.31 to 0.68 s (0.68 s on the first request) |
+| trace capture (`trace_s`) | 0.028 s on three requests; 1.30 s on the first, which compiled kernels |
+| decode rate | 63.6 to 64.0 tokens per second on three requests; 48.9 on the first (272 tokens, with the first-run costs inside it) |
+| total time per request | 16 to 20 s |
+| completion tokens | 272, 294, 358 and 535, in the order of the images; `finish_reason` was `stop` on all four |
+
+All four replies are well-formed XML and render with ImageMagick. The host encoder time here (11 s at a load of about 3) is much lower than the 52 to 62 s of the encoder comparison above, which ran at a load average of 50 to 80; the two figures come from different hosts' loads and are not a repeat of one measurement.
+
+Comparison with the Hugging Face CPU capture (greedy, bf16). The server's token ids agree with the capture's for 66, 81, 114 and 73 tokens (shapes, chart, icon, flow), and then diverge. The host encoder is a different computation from the model's own (its check floor is a cosine of 0.995), so an early greedy flip is expected. It does not show a wrong port: the PR 911 bench, which feeds the decoder the capture's own embeddings, matched 48 of 48 decode steps on the shapes capture. Rendered at 512 pixels, the mean absolute grey difference between the server's picture and the reference picture, on a scale of 0 to 255, is 4.9 (shapes), 2.2 (chart), 25.7 (icon) and 5.1 (flow). By eye, shapes, chart and flow have the same structure and layout as the reference. In the icon, the star and the outer rings match and the inner red ring is drawn as a different shape than in the reference. The output is not equal to the reference. Four images, one request each, is the whole sample.
 
 ## Limitations
 
 - Decoding is greedy only. The model's card suggests a higher temperature for photographs and natural scenes; this server ignores `temperature`.
 - One image per request, one request at a time. A request that arrives while one runs gets `503`.
-- Decode speed through the server has not been measured. The decoder's own step time was measured by the PR 911 runs (about 15 to 16 ms, see Expected performance) and the host encoder's time comes before the first token. Both the step time and the trace lifecycle were run on the chip only at a context of 2,048 and a 256 MB trace region.
+- Boot check: not passed (issue 915). With the pinned `ttnn==0.80.0` wheel from PyPI, `tt-orchard can boot` of the bundle failed at start-up: the start-up thread stayed at 100 percent of one core for more than 7 minutes inside `ttnn.from_torch` of the embedding table (129,280 by 1,280 in bfloat16, 331 MB), with the device already open. In an isolated probe, an upload of 12,000 rows (30.7 MB) took 0.002 s, and an upload of 16,000 rows (41 MB) did not finish in 100 s; that held for ttnn 0.80.0 (numpy 1.26.4 and 2.5.3) and for ttnn 0.82.0 (numpy 1.26.4). The host's source build of tt-metal (also 0.80.0) uploaded the whole table in 0.02 s, in the main thread and in a worker thread. Until issue 915 is understood, this bundle's pinned ttnn cannot serve the port on that host.
+- A start-up that is stuck needs SIGKILL and a chip reset. While the start-up thread is stuck, SIGTERM sent to the server is ignored (uvicorn waits for the lifespan start-up to end). This is a known limit and is not fixed here.
+- Decode speed through the server was measured once, with the source-build ttnn and not the bundle's environment (section "Through the server"): 63.6 to 64.0 tokens per second on three of four requests, with replies of 272 to 535 tokens. The PR 911 runs used a cache of 2,048 positions. The server run allowed 8,192 positions and used at most about 1,600 (1,060 prompt positions and at most 535 generated), so no step time near 8,192 positions has been measured.
 - If a trace capture or release fails in a way the port cannot undo, the port refuses all work and so does the server (`503`) until it is restarted. That path has been tested on a stand-in for ttnn and has not run on a chip.
 - The chip port was checked for 1,068 positions (a 1,060 position prefill and 8 decode steps) with a cache of 2,048 positions. Longer generations (the model card speaks of SVG documents past 10,000 tokens) were not run on the chip. The server's default limit of 8,192 positions and its ceiling of 32,768 are settings. No generation that long was measured. An SVG cut at the token limit is not valid SVG.
-- Quality of the generated SVG (does it look like the image) was not measured. No renderer was run on the output. The four captures show hidden-state agreement with the reference. They do not show visual fidelity.
+- Quality of the generated SVG was checked on four images only. The four replies from the server run render, and the mean grey difference to the reference picture is 2.2 to 5.1 for three of them and 25.7 for the icon, whose inner red ring is a different shape (section "Through the server"). The output is not equal to the reference, and four images do not show visual fidelity in general.
 - The image encoder runs on the host CPU in bf16 and can take many seconds per request, more on a loaded host. Only the SAM-plus-CLIP flow at 2,048 by 2,048 (the model card's untiled flow) is implemented; the model's tiled flow for local views is not.
 - The image types accepted are PNG, JPEG, WebP, GIF and BMP (the first frame of an animation). An image over the limits above is refused.
 - The server has no sign-in, no TLS and no rate limit. It binds 127.0.0.1 by default; `HOST=0.0.0.0` listens on every interface, which is only for a network you trust. It decodes images that clients send (an image more than 4,096 times longer than it is wide, such as 5,000 by 1, is accepted and becomes a one pixel line on the grey canvas); the limits above bound the memory a request can take, and they are not a substitute for keeping the port private.
 - The generated SVG is model output. Treat it as untrusted: it can hold scripts and links. Render it with a renderer that does not run scripts, and do not embed it in a web page without sanitising it.
-- Tested on one machine with Blackhole chips and `ttnn` 0.80.0 (the PyPI wheel), Python 3.12. Other board types were not tested.
+- Tested on one machine with Blackhole chips, with `ttnn` 0.80.0 as built from the tt-metal source on that host, Python 3.12. The pinned PyPI wheel of the same version did not start the server there (issue 915). Other board types were not tested.
 
 ## Licensing
 

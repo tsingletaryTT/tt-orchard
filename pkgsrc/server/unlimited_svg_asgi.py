@@ -930,34 +930,47 @@ async def _http(scope, receive, send):
 async def app(scope, receive, send):
     if scope["type"] == "lifespan":
         close = None
-        while True:
-            msg = await receive()
-            if msg["type"] == "lifespan.startup":
-                hand = _StartupHandoff()
-                try:
-                    close = await asyncio.get_running_loop().run_in_executor(None, _startup_thread, settings(), hand)
-                except asyncio.CancelledError:
-                    _abandon_startup(hand)          # the thread goes on; whichever side is second closes the device (see _StartupHandoff)
-                    raise
-                except BaseException as exc:  # noqa: BLE001
-                    sys.stderr.write(f"serve: start-up failed: {type(exc).__name__}: {exc}\n")
-                    await send({"type": "lifespan.startup.failed", "message": f"{type(exc).__name__}: {exc}"})
-                    return
-                await send({"type": "lifespan.startup.complete"})
-            elif msg["type"] == "lifespan.shutdown":
-                closed = True
-                if close:
+        shutting_down = False
+        try:
+            while True:
+                msg = await receive()
+                if msg["type"] == "lifespan.startup":
+                    hand = _StartupHandoff()
                     try:
-                        closed = await asyncio.get_running_loop().run_in_executor(None, _close_when_idle, close)
-                    except Exception as exc:  # noqa: BLE001  a close that raises is a failed shutdown, said in the lifespan protocol and in the log
-                        sys.stderr.write(f"serve: shutdown failed: close_device raised {type(exc).__name__}: {str(exc)[:200]}; the device may still be open, "
-                                         "and the lease and any reset of the chip are the operator's\n")
-                        await send({"type": "lifespan.shutdown.failed", "message": f"close_device raised {type(exc).__name__}: {str(exc)[:200]}"})
+                        close = await asyncio.get_running_loop().run_in_executor(None, _startup_thread, settings(), hand)
+                    except asyncio.CancelledError:
+                        _abandon_startup(hand)          # the thread goes on; whichever side is second closes the device (see _StartupHandoff)
+                        raise
+                    except BaseException as exc:  # noqa: BLE001
+                        sys.stderr.write(f"serve: start-up failed: {type(exc).__name__}: {exc}\n")
+                        await send({"type": "lifespan.startup.failed", "message": f"{type(exc).__name__}: {exc}"})
                         return
-                if closed:
-                    await send({"type": "lifespan.shutdown.complete"})
-                else:
-                    await send({"type": "lifespan.shutdown.failed", "message": "shutdown timeout: a request was still running, the device was not closed"})
-                return
+                    await send({"type": "lifespan.startup.complete"})
+                elif msg["type"] == "lifespan.shutdown":
+                    closed = True
+                    shutting_down = True
+                    if close:
+                        try:
+                            closed = await asyncio.get_running_loop().run_in_executor(None, _close_when_idle, close)
+                        except Exception as exc:  # noqa: BLE001  a close that raises is a failed shutdown, said in the lifespan protocol and in the log
+                            sys.stderr.write(f"serve: shutdown failed: close_device raised {type(exc).__name__}: {str(exc)[:200]}; the device may still be open, "
+                                             "and the lease and any reset of the chip are the operator's\n")
+                            await send({"type": "lifespan.shutdown.failed", "message": f"close_device raised {type(exc).__name__}: {str(exc)[:200]}"})
+                            return
+                    if closed:
+                        await send({"type": "lifespan.shutdown.complete"})
+                    else:
+                        await send({"type": "lifespan.shutdown.failed", "message": "shutdown timeout: a request was still running, the device was not closed"})
+                    return
+        except asyncio.CancelledError:
+            # Cancelled while it waits for the next message (or while it sends the start-up reply): the shutdown message will not come, so the device
+            # is closed here. A cancel during the shutdown itself finds the close already running in its thread, and it is not closed a second time.
+            if close is not None and not shutting_down:
+                sys.stderr.write("serve: the lifespan task was cancelled, closing the device\n")
+                try:
+                    _close_when_idle(close)
+                except Exception as exc:  # noqa: BLE001
+                    sys.stderr.write(f"serve: close_device raised {type(exc).__name__}: {str(exc)[:200]}; the device may still be open\n")
+            raise
     elif scope["type"] == "http":
         await _http(scope, receive, send)

@@ -801,3 +801,168 @@ def test_a_health_probe_that_raises_a_protocol_error_counts_as_not_ready_yet(spe
     monkeypatch.setattr(can, "_http", flaky)
     ev = can.boot_check(fake_bundle(tmp_path), tmp_path / "work", spec, install=False, health_timeout=60)
     assert ev["passed"], ev
+
+
+# ---- a boot check that is told to stop must stop the server it started (PR 913, chip window of 2026-12-03) ----------------------------------
+
+DRIVER = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from orchard import can
+spec = can.load_spec(Path(sys.argv[2]), base=Path(sys.argv[3]))
+can.boot_check(Path(sys.argv[4]), Path(sys.argv[5]), spec, install=False, health_timeout=120, port=int(sys.argv[6]))
+"""
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("sig,code", [("SIGTERM", 143), ("SIGINT", None)])
+def test_a_boot_check_that_gets_a_stop_signal_stops_the_server_it_started(base, tmp_path, sig, code):
+    """`tt-orchard can boot` told to stop used to die at once (SIGTERM has no Python handler) and leave its server, and the chip, running."""
+    import signal as sg
+    import socket
+    import time
+    import urllib.request
+    pidfile = tmp_path / "server.pid"
+    b = fake_bundle(tmp_path, run_sh_body=f'#!/usr/bin/env bash\necho $$ > "{pidfile}"\nexport TOY_ANSWER=Paris\nexec "{sys.executable}" "$(dirname "$0")/server.py"\n')
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    parent = subprocess.Popen([sys.executable, "-c", DRIVER, str(ROOT), str(base / "can.toml"), str(base), str(b), str(tmp_path / "work"), str(port)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    server_pid = None
+    try:
+        deadline = time.time() + 60
+        while time.time() < deadline and parent.poll() is None:
+            try:
+                if urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2).status == 200:
+                    break
+            except OSError:
+                time.sleep(0.2)
+        assert parent.poll() is None, parent.communicate()
+        server_pid = int(pidfile.read_text())
+        assert _alive(server_pid)
+        parent.send_signal(getattr(sg, sig))
+        parent.wait(timeout=90)
+        if code is not None:
+            assert parent.returncode == code, (parent.returncode, parent.stderr.read()[-500:])
+        assert _wait_gone(server_pid, 10), "the boot check ended and left its server running"
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+        if server_pid and _alive(server_pid):
+            os.killpg(server_pid, sg.SIGKILL)          # the server is in its own session, so its group id is its pid
+
+
+def _wait_gone(pid, seconds):
+    import time
+    deadline = time.time() + seconds
+    while time.time() < deadline and _alive(pid):
+        time.sleep(0.1)
+    return not _alive(pid)
+
+
+def test_the_sigterm_handler_raises_once_so_the_clean_up_is_not_interrupted_and_is_put_back():
+    """Run in a child process: a broken handler would otherwise end the test run itself."""
+    code = r"""
+import os, signal, sys, time
+sys.path.insert(0, sys.argv[1])
+from orchard import can
+before = signal.getsignal(signal.SIGTERM)
+restore = can._sigterm_as_interrupt()
+raised = 0
+for _ in range(2):                                    # the second SIGTERM comes while the first one is being handled
+    try:
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.5)
+    except can._Terminated:
+        raised += 1
+restore()
+print(raised, signal.getsignal(signal.SIGTERM) == before)
+"""
+    r = subprocess.run([sys.executable, "-c", code, str(ROOT)], capture_output=True, text=True, timeout=60)
+    assert r.stdout.split() == ["1", "True"], (r.returncode, r.stdout, r.stderr[-500:])
+
+
+def test_a_boot_check_puts_the_previous_sigterm_handler_back_when_it_ends(spec, tmp_path):
+    import signal as sg
+    before = sg.getsignal(sg.SIGTERM)
+    ev = can.boot_check(fake_bundle(tmp_path, run_sh_body="#!/usr/bin/env bash\nexit 3\n"), tmp_path / "work", spec, install=False, health_timeout=30)
+    assert not ev["passed"]
+    assert sg.getsignal(sg.SIGTERM) == before
+
+
+def test_the_sigterm_handler_is_not_installed_outside_the_main_thread():
+    import signal as sg
+    import threading
+    out = {}
+
+    def work():
+        before = sg.getsignal(sg.SIGTERM)
+        restore = can._sigterm_as_interrupt()
+        restore()
+        out["same"] = sg.getsignal(sg.SIGTERM) == before
+    t = threading.Thread(target=work)
+    t.start()
+    t.join(10)
+    assert out == {"same": True}
+
+
+# ---- the server is stopped on every path, and a server that does not stop fails the check (PR 913, round 13) ---------------------------------
+
+class _Proc:
+    """What `_stop` needs of a Popen: a pid and a `wait` that times out (the process did not end)."""
+    pid = 4_000_000
+
+    def __init__(self, ends):
+        self.ends = ends
+
+    def wait(self, timeout=None):
+        if not self.ends:
+            raise subprocess.TimeoutExpired("x", timeout)
+        return 0
+
+
+def test_stop_says_whether_the_server_ended(monkeypatch):
+    sent = []
+    monkeypatch.setattr(can.os, "killpg", lambda pid, sig: sent.append(sig))
+    assert can._stop(_Proc(True)) is True
+    assert can._stop(_Proc(False), grace=0.01) is False and len(sent) == 3          # TERM and KILL for the second one, TERM for the first
+
+
+def test_a_server_that_would_not_stop_fails_a_check_that_had_passed(spec, tmp_path, monkeypatch):
+    """The evidence was written as a pass before the server was stopped, and a server that survived SIGKILL left it saying so."""
+    monkeypatch.setattr(can, "_stop", lambda proc, grace=60.0: (can.os.killpg(proc.pid, can.signal.SIGKILL), False)[1])
+    work = tmp_path / "work"
+    ev = can.boot_check(fake_bundle(tmp_path), work, spec, install=False, health_timeout=30)
+    try:
+        assert not ev["passed"] and not ev["checks"]["server_stopped"]["ok"]
+        assert json.loads((work / "boot-check.json").read_text())["passed"] is False
+    finally:
+        pass
+
+
+def test_an_interrupt_during_the_clean_up_kills_the_server_group_at_once(tmp_path, monkeypatch):
+    """A second Ctrl-C while `_stop` waits used to abandon the clean-up and leave the server running."""
+    import signal as sg
+    import time
+    child = subprocess.Popen(["bash", "-c", 'trap "" TERM; sleep 120'], start_new_session=True)
+
+    def interrupted(proc, grace=60.0):
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(can, "_stop", interrupted)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            can._stop_surely(child)
+        assert child.wait(timeout=10) == -sg.SIGKILL
+    finally:
+        if child.poll() is None:
+            os.killpg(child.pid, sg.SIGKILL)

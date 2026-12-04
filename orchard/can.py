@@ -1142,18 +1142,33 @@ def _stream_events(url: str, body: dict, *, timeout: float) -> tuple[int, list[t
         return exc.code, events, reported
 
 
-def _stop(proc: subprocess.Popen, grace: float = 60.0) -> None:
-    """Stop the server's session. It started in its own session, so its process group id is its pid; nothing is matched by name."""
+def _stop(proc: subprocess.Popen, grace: float = 60.0) -> bool:
+    """Stop the server's session. It started in its own session, so its process group id is its pid; nothing is matched by name. Returns True when the
+    server ended, and False when it was still there after SIGTERM, the grace period, SIGKILL and 30 s more (a process in an uninterruptible wait)."""
     for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 30.0)):
         try:
             os.killpg(proc.pid, sig)
         except ProcessLookupError:
-            return
+            return True
         try:
             proc.wait(timeout=wait)
-            return
+            return True
         except subprocess.TimeoutExpired:
             continue
+    return False
+
+
+def _stop_surely(proc: subprocess.Popen) -> bool:
+    """`_stop`, and when something interrupts it (a second Ctrl-C or SIGTERM while it waits), SIGKILL the server's session at once before the
+    interrupt goes on. The clean-up never ends with the server, and its chip, still running."""
+    try:
+        return _stop(proc)
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        raise
 
 
 LOUD_DBFS = -40.0        # choice: a 100 ms window louder than this counts as sound (the clips of the first music runs had at least 59% of windows above it)
@@ -1218,6 +1233,27 @@ def _music_checks(base: str, ck: Check, check, evidence: dict) -> None:
           f"peak {st['peak']}, {st['loud_fraction']:.0%} of 100 ms windows above {LOUD_DBFS:g} dBFS; at least {ck.min_peak} and {ck.min_loud_fraction:.0%} wanted")
 
 
+class _Terminated(KeyboardInterrupt):
+    """SIGTERM, raised in the main thread as an interrupt so the `finally` that stops the server runs."""
+
+
+def _sigterm_as_interrupt():
+    """Make SIGTERM raise `_Terminated` (once: a second SIGTERM during the clean-up is ignored, so the server is still stopped). Without this, a
+    `tt-orchard can boot` that is told to stop dies at once and leaves the server it started, and its chip, running. Returns a function that puts the
+    previous handler back. Outside the main thread a handler cannot be installed; the previous behaviour is kept and the returned function does nothing."""
+    fired = []
+
+    def handler(signum, frame):
+        if not fired:
+            fired.append(1)
+            raise _Terminated()
+    try:
+        previous = signal.signal(signal.SIGTERM, handler)
+    except ValueError:
+        return lambda: None
+    return lambda: signal.signal(signal.SIGTERM, previous)
+
+
 def boot_check(bundle, work, spec: Spec, *, env: dict | None = None, health_timeout: float = BOOT_HEALTH_TIMEOUT_S,
                port: int | None = None, install: bool = True, job_timeout: float = BOOT_REQUEST_TIMEOUT_S) -> dict:
     """Install a COPY of the staged bundle under `work`, serve it with the copy's own run.sh and test it. The staged directory is never
@@ -1225,18 +1261,30 @@ def boot_check(bundle, work, spec: Spec, *, env: dict | None = None, health_time
     Returns the evidence; `passed` is true only if every check passed. A server that is still running is stopped on every path.
 
     Evidence from an earlier run never stands for this one: `boot-check.json` is moved to `boot-check.json.previous` before anything else, and an
-    exception while the check runs is written into the new evidence as a failed `crash` check. Only an interrupt (Ctrl-C) leaves no file at all."""
+    exception while the check runs is written into the new evidence as a failed `crash` check. Only an interrupt (Ctrl-C, SIGTERM) leaves no file at all;
+    the server is stopped on that path too, and SIGTERM ends the process with status 143. The evidence is written before the server is stopped, so
+    a server that is still running afterwards flips it: a failed `server_stopped` check, and the file is written again."""
     work = Path(work).resolve()          # the server starts in the copy's directory, so a relative path would double up
     work.mkdir(parents=True, exist_ok=True)
     old = work / "boot-check.json"
     if old.exists() or old.is_symlink():
         old.replace(work / "boot-check.json.previous")      # kept as evidence, but no longer at the path a reader takes for the result
     evidence: dict = {"name": spec.name, "checks": {}, "passed": False}
+    restore_sigterm = _sigterm_as_interrupt()
     try:
-        return _boot_check(bundle, work, spec, evidence, env=env, health_timeout=health_timeout, port=port, install=install, job_timeout=job_timeout)
+        ev = _boot_check(bundle, work, spec, evidence, env=env, health_timeout=health_timeout, port=port, install=install, job_timeout=job_timeout)
+        if ev.get("server_stopped") is False:
+            # The evidence was written before the server was stopped. A server that is still running holds the chip, so the check does not pass.
+            ev["checks"]["server_stopped"] = {"ok": False, "detail": "the server was still running after SIGTERM and SIGKILL"}
+            ev = _finish(work, ev)
+        return ev
+    except _Terminated:
+        raise SystemExit(143) from None          # the server was stopped by the `finally` of _boot_check on the way here; 143 is the shell's value for SIGTERM
     except Exception as exc:  # noqa: BLE001 - recorded, so the evidence file exists and says the run failed
         evidence["checks"]["crash"] = {"ok": False, "detail": f"{type(exc).__name__}: {str(exc)[:300]}"}
         return _finish(work, evidence)
+    finally:
+        restore_sigterm()
 
 
 def _boot_check(bundle, work: Path, spec: Spec, evidence: dict, *, env, health_timeout, port, install, job_timeout) -> dict:
@@ -1267,8 +1315,8 @@ def _boot_check(bundle, work: Path, spec: Spec, evidence: dict, *, env, health_t
     with open(server_log, "wb") as out:          # a log from an earlier run must not satisfy ready_contains
         proc = subprocess.Popen(["bash", str(copy / "run.sh")], stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=serve_env,
                                 start_new_session=True, cwd=str(copy))
-    evidence["server_pid"] = proc.pid
     try:
+        evidence["server_pid"] = proc.pid          # inside the try: an interrupt after the start must still reach the `finally` that stops the server
         t0, healthy = time.time(), False
         while time.time() - t0 < health_timeout and proc.poll() is None:
             try:
@@ -1400,7 +1448,7 @@ def _boot_check(bundle, work: Path, spec: Spec, evidence: dict, *, env, health_t
         check("transport", False, f"{type(exc).__name__}: {exc}")
         return _finish(work, evidence)
     finally:
-        _stop(proc)
+        evidence["server_stopped"] = _stop_surely(proc)
 
 
 def _bundle_config(copy: Path):
