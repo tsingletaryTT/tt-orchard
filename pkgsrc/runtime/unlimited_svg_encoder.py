@@ -24,9 +24,11 @@ The flow (the card's, for a 2048 by 2048 global view and no tiles):
   6. the merge: 32 rows of (32 vectors, then `image_newline`), then `view_seperator` (1,057 vectors; the spelling is the checkpoint's),
      placed between BOS and the tokens of " SVG:". That is 1 + 1,057 + 2 = 1,060 decoder positions.
 
-Memory: the global SAM blocks add a relative-position bias of 16,384 x 16,384 per head (537 MB of bf16 each). `bias_budget` bounds the bytes of bias
-built at once (default 1.5 GB, so two heads at a time in a global block, while a windowed block, whose bias is 196 x 196, runs all its heads in one call).
-The answer does not depend on the budget (attention is per head); `tests/test_unlimited_svg_encoder.py` checks that.
+Memory: the global SAM blocks add a relative-position bias of 16,384 x 16,384 per head (537 MB of bf16, 1.07 GB of float32, each). `bias_budget` bounds the bytes
+of bias built at once, counted in the dtype the encoder runs in (default 1.5 GB: two heads at a time in a bfloat16 global block, one at a time in float32, while a
+windowed block, whose bias is 196 x 196, runs all its heads in one call). The answer does not depend on the budget (attention is per head);
+`tests/test_unlimited_svg_encoder.py` checks that. The image path before the encoder has its own bound, `IMAGE_STAGE_BUDGET` (the same 1.5 GB): the pixel tensor is
+2048 x 2048 whatever the size of the upload, so what grows with the upload is the decoded image and the copies `prepare_image` makes of it.
 """
 from __future__ import annotations
 
@@ -46,16 +48,18 @@ N_IMAGE_ROWS = OUT_SIDE * (OUT_SIDE + 1) + 1       # 32 rows of 33, plus the sep
 H = 1280                          # decoder width
 BOS_ID = 0
 PROMPT_TAIL = " SVG:"             # the card's prompt "<image> SVG:" with the image marker removed (the text after it)
-DEFAULT_BIAS_BUDGET = 1_500_000_000      # bytes of attention bias (bf16) materialised at once in the SAM blocks
+DEFAULT_BIAS_BUDGET = 1_500_000_000      # bytes of attention bias materialised at once in the SAM blocks (counted in the dtype the encoder runs in)
+IMAGE_STAGE_BUDGET = DEFAULT_BIAS_BUDGET  # bytes the image path (decode, EXIF, alpha, resize, pixel tensor) may add to the process for the largest image the server accepts
 
 
 # ------------------------------------------------------------------------------------------------ image preparation ----------
 def flatten_alpha(image):
-    """Composite transparent pixels onto white, as the card does, so that they do not turn black. Returns an RGB image."""
+    """Composite transparent pixels onto white, as the card does, so that they do not turn black. Returns an RGB image (the same object when the input is
+    already opaque RGB, so a caller must not change it)."""
     from PIL import Image
     if image.mode not in ("RGBA", "LA", "PA") and "transparency" not in image.info:
-        return image.convert("RGB")
-    rgba = image.convert("RGBA")
+        return image if image.mode == "RGB" else image.convert("RGB")      # the caller only reads the result; no copy of a large RGB image
+    rgba = image if image.mode == "RGBA" else image.convert("RGBA")       # no copy of a large RGBA image that is already RGBA
     white = Image.new("RGB", rgba.size, (255, 255, 255))
     white.paste(rgba, mask=rgba.getchannel("A"))
     return white
@@ -65,7 +69,17 @@ def prepare_image(image):
     """The card's preprocessing: EXIF transpose, alpha flattened onto white, long edge scaled to 2048 and centred on a grey 2048 x 2048 canvas.
     `image` is an opened PIL image. Returns an RGB PIL image of exactly 2048 x 2048."""
     from PIL import Image, ImageOps
-    return ImageOps.pad(flatten_alpha(ImageOps.exif_transpose(image)), (IMAGE_SIZE, IMAGE_SIZE), method=Image.Resampling.BICUBIC, color=GREY)
+    return ImageOps.pad(flatten_alpha(_oriented(image)), (IMAGE_SIZE, IMAGE_SIZE), method=Image.Resampling.BICUBIC, color=GREY)
+
+
+def _oriented(image):
+    """The image with its EXIF orientation applied. `ImageOps.exif_transpose` returns a full copy even when there is nothing to turn, which at the
+    pixel limit is 400 MB of RGBA for no reason, so an image without a turning orientation is returned as it is (the caller only reads it)."""
+    from PIL import ImageOps
+    image.load()
+    if image.getexif().get(0x0112, 1) in (1, None):                       # 0x0112 is the Orientation tag; 1 means upright
+        return image
+    return ImageOps.exif_transpose(image)
 
 
 def to_tensor(padded) -> torch.Tensor:
@@ -109,9 +123,10 @@ def _rel_bias(q: torch.Tensor, rel_h: torch.Tensor, rel_w: torch.Tensor, h: int,
     return (bh + bw).reshape(n, h * w, h * w)
 
 
-def slices_per_call(n_tokens: int, budget: int) -> int:
-    """How many (window, head) slices of attention bias, each n_tokens x n_tokens in bf16, fit in `budget` bytes (at least one)."""
-    return max(1, budget // (n_tokens * n_tokens * 2))
+def slices_per_call(n_tokens: int, budget: int, itemsize: int = 2) -> int:
+    """How many (window, head) slices of attention bias, each n_tokens x n_tokens of `itemsize` bytes an element (2 for the server's bfloat16, 4 for
+    float32), fit in `budget` bytes (at least one)."""
+    return max(1, budget // (n_tokens * n_tokens * itemsize))
 
 
 class _SamAttention(nn.Module):
@@ -130,7 +145,7 @@ class _SamAttention(nn.Module):
         q, k, v = qkv.reshape(3, B * self.heads, Hh * W, -1).unbind(0)       # [B*heads, N, d]
         outs = []
         N = Hh * W
-        step = slices_per_call(N, self.bias_budget)
+        step = slices_per_call(N, self.bias_budget, q.element_size())
         for s in range(0, B * self.heads, step):                               # slices are independent, so chunking does not change the result
             qc, kc, vc = q[s:s + step], k[s:s + step], v[s:s + step]
             bias = _rel_bias(qc, self.rel_pos_h, self.rel_pos_w, Hh, W)

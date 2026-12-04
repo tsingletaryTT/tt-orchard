@@ -194,7 +194,7 @@ def test_the_bias_budget_does_not_change_the_attention(size):
     outs = []
     N = size * size
     for slices in (1, 2, 4, 6, 100):                                # the budget decides how many heads go through one call
-        attn.bias_budget = slices * N * N * 2
+        attn.bias_budget = slices * N * N * x.element_size()        # x is float32 here, so a slice of bias is 4 bytes an element
         with torch.inference_mode():
             outs.append(attn(x))
     for o in outs[1:]:
@@ -205,6 +205,42 @@ def test_the_default_budget_chunks_a_global_block_and_not_a_windowed_one():
     assert E.slices_per_call(128 * 128, E.DEFAULT_BIAS_BUDGET) == 2                  # 537 MB per head: two heads at a time in a global block of the 2048 flow
     assert E.slices_per_call(14 * 14, E.DEFAULT_BIAS_BUDGET) >= 100 * 12              # all 100 windows x 12 heads in one call
     assert E.slices_per_call(10 ** 6, 1) == 1                                          # never zero, so the loop always advances
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_every_bias_the_attention_builds_fits_the_budget_in_the_dtype_it_runs_in(dtype):
+    """Review of PR 913, memory round. The budget counted two bytes an element, so a float32 encoder built a bias twice the size the budget allowed
+    (two 1.07 GB heads, 2.15 GB, against 1.5 GB at the 2048 flow; measured: peak tensor memory 2,368 MB against 1,184 MB for bfloat16). This watches the
+    bias tensors the attention really builds, at a small size, so the wiring is checked and not only `slices_per_call`."""
+    attn = E._SamAttention(48, 6, 16).to(dtype)
+    for p in attn.parameters():
+        torch.nn.init.normal_(p, std=0.3)
+    size = 16
+    N = size * size
+    budget = 2 * N * N * dtype.itemsize + 7                          # room for exactly two slices in this dtype
+    attn.bias_budget = budget
+    built = []
+    real = E._rel_bias
+
+    def spy(*a, **k):
+        out = real(*a, **k)
+        built.append(out.numel() * out.element_size())
+        return out
+    E._rel_bias = spy
+    try:
+        with torch.inference_mode():
+            attn(torch.randn(1, size, size, 48).to(dtype))
+    finally:
+        E._rel_bias = real
+    assert built and max(built) <= budget, (dtype, built, budget)
+    assert len(built) == 3                                           # 6 heads, two at a time: the budget really chunks
+
+
+def test_slices_per_call_counts_the_element_size():
+    n = 128 * 128
+    assert E.slices_per_call(n, E.DEFAULT_BIAS_BUDGET, 2) == 2        # bfloat16: 537 MB a head
+    assert E.slices_per_call(n, E.DEFAULT_BIAS_BUDGET, 4) == 1        # float32: 1.07 GB a head, so one at a time (never zero)
+    assert E.slices_per_call(n, E.DEFAULT_BIAS_BUDGET) == 2           # the default is the server's bfloat16
 
 
 def test_window_partition_round_trips_with_padding():
@@ -343,3 +379,121 @@ def test_the_package_code_cannot_run_repository_code_or_reach_the_network(path):
 def test_the_scan_sees_what_it_is_meant_to_see(snippet, expect):
     got = violations(snippet)
     assert (expect in got) if expect else got == []
+
+
+# ---- host memory of the image path (review of PR 913, memory round) --------------------------------------------------------------
+
+# A child process opens the largest image the server accepts by default, runs the image path the server runs (the decode that `open_checked_image` does, then
+# `prepare_image`, then `to_tensor` and the caller's cast), and reports how far the resident peak rose above the process before it started. One image per
+# process, because the peak of a process cannot be split between two images. The image is RGBA, the mode with the most copies. The source file is written
+# by an earlier child so that this process, and the one measuring, hold no leftovers from building it.
+_CHILD = r"""
+import io, json, sys
+sys.path.insert(0, sys.argv[1])
+mode, path, side = sys.argv[2], sys.argv[3], int(sys.argv[4])
+from PIL import Image
+if mode == "make":
+    Image.new("RGBA", (side, side), (10, 120, 200, 128)).save(path, "PNG")
+    sys.exit(0)
+import torch
+import unlimited_svg_encoder as E
+
+def kb(key):
+    for line in open("/proc/self/status"):
+        if line.startswith(key + ":"):
+            return int(line.split()[1])
+
+raw = open(path, "rb").read()
+open("/proc/self/clear_refs", "w").write("5")                      # peak resident size := current size
+base = kb("VmRSS")
+Image.MAX_IMAGE_PIXELS = None
+im = Image.open(io.BytesIO(raw))
+im.load()                                                           # decoded, as `open_checked_image` leaves it
+px = E.to_tensor(E.prepare_image(im)).to(torch.bfloat16)
+im.close()
+print(json.dumps({"base_kb": base, "peak_kb": kb("VmHWM"), "rss_end_kb": kb("VmRSS"), "dtype": str(px.dtype)}))
+"""
+
+
+def _asgi():
+    spec = importlib.util.spec_from_file_location("unlimited_svg_asgi_memory_test", ROOT / "pkgsrc" / "server" / "unlimited_svg_asgi.py")
+    m = importlib.util.module_from_spec(spec)
+    sys.modules["unlimited_svg_asgi_memory_test"] = m
+    spec.loader.exec_module(m)
+    return m
+
+
+def _measure_image_path(tmp_path, side):
+    import subprocess
+    if not Path("/proc/self/clear_refs").exists():
+        pytest.skip("the resident peak can only be reset on Linux")
+    png = tmp_path / "big.png"
+    run = lambda *a: subprocess.run([sys.executable, "-I", "-c", _CHILD, str(ROOT / "pkgsrc" / "runtime"), *a], capture_output=True, text=True, timeout=300)  # noqa: E731
+    made = run("make", str(png), str(side))
+    assert made.returncode == 0, made.stderr[-500:]
+    got = run("measure", str(png), str(side))
+    if got.returncode != 0 and "clear_refs" in got.stderr:
+        pytest.skip("this system does not let a process reset its resident peak")
+    assert got.returncode == 0, got.stderr[-500:]
+    return __import__("json").loads(got.stdout.strip().splitlines()[-1])
+
+
+def test_the_largest_allowed_image_keeps_the_image_path_inside_its_budget(tmp_path):
+    """A real measurement: the growth in resident peak for the largest default image, and the same figure scaled to the largest image the settings can
+    allow (UNLIMITED_SVG_MAX_PIXELS up to its ceiling), must each stay under `IMAGE_STAGE_BUDGET`. The scaling is linear in pixels and so errs high,
+    since the pixel tensor and the model's own buffers do not grow with the upload. Measured on the dev box (RGBA, torch 2.7, Pillow 10.4): 6,324 x 6,324 grew the
+    peak by 371 MiB with the copies removed (651 MiB before), and 10,000 x 10,000 by 861 MiB (1,624 MiB before)."""
+    srv = _asgi()
+    default_pixels, ceiling_pixels = srv.settings({})["max_pixels"], srv.CEIL["max_pixels"]
+    side = int(default_pixels ** 0.5)
+    assert side * side <= default_pixels and side <= srv.settings({})["max_side"]
+    r = _measure_image_path(tmp_path, side)
+    assert r["dtype"] == "torch.bfloat16"
+    grew = (r["peak_kb"] - r["base_kb"]) * 1024
+    per_pixel = grew / (side * side)
+    assert grew <= E.IMAGE_STAGE_BUDGET, f"the default largest image grew the peak by {grew / 1e9:.2f} GB, budget {E.IMAGE_STAGE_BUDGET / 1e9:.2f} GB"
+    at_ceiling = per_pixel * ceiling_pixels
+    assert at_ceiling <= E.IMAGE_STAGE_BUDGET, (f"{per_pixel:.1f} bytes a pixel puts the largest image the settings allow ({ceiling_pixels} pixels) at "
+                                                f"{at_ceiling / 1e9:.2f} GB, budget {E.IMAGE_STAGE_BUDGET / 1e9:.2f} GB")
+
+
+def test_the_prepared_image_is_the_same_whether_or_not_the_copies_are_skipped():
+    """`prepare_image` no longer copies an image that has no EXIF turn and is already RGB or RGBA. The result must equal what the copying calls gave."""
+    from PIL import ImageOps
+    import random
+    rnd = random.Random(0)
+
+    def old(image):
+        im = ImageOps.exif_transpose(image)
+        if im.mode not in ("RGBA", "LA", "PA") and "transparency" not in im.info:
+            im = im.convert("RGB")
+        else:
+            rgba = im.convert("RGBA")
+            im = Image.new("RGB", rgba.size, (255, 255, 255))
+            im.paste(rgba, mask=rgba.getchannel("A"))
+        return ImageOps.pad(im, (2048, 2048), method=Image.Resampling.BICUBIC, color=E.GREY)
+
+    def noise(mode, n):
+        return Image.frombytes(mode, (60, 40), bytes(rnd.randrange(256) for _ in range(60 * 40 * n)))
+    cases = {"RGB": noise("RGB", 3), "RGBA": noise("RGBA", 4), "L": noise("L", 1), "LA": noise("LA", 2)}
+    p = noise("L", 1).convert("P")
+    p.info["transparency"] = 3
+    cases["P with transparency"] = p
+    for turn in (3, 6, 8):
+        im = noise("RGBA", 4)
+        exif = im.getexif()
+        exif[0x0112] = turn
+        buf = io.BytesIO()
+        im.save(buf, "PNG", exif=exif)
+        cases[f"RGBA turned {turn}"] = Image.open(io.BytesIO(buf.getvalue()))
+    for name, im in cases.items():
+        assert E.prepare_image(im).tobytes() == old(im).tobytes(), name
+
+
+def test_prepare_image_does_not_change_the_image_it_is_given():
+    """The copies are skipped because the callers only read. Pin that: the pixels and the mode of the input are the same afterwards."""
+    for mode, colour in (("RGB", (1, 2, 3)), ("RGBA", (1, 2, 3, 4))):
+        im = Image.new(mode, (30, 20), colour)
+        before = (im.mode, im.size, im.tobytes())
+        E.prepare_image(im)
+        assert (im.mode, im.size, im.tobytes()) == before

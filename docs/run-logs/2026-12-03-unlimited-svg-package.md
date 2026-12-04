@@ -117,3 +117,32 @@ Twelve mutations, each applied and each turning a test red (the body built by co
 Nothing but a constant gain beyond 2 percent in norm is newly caught. The relative-error bound adds only a corner (cosine at the floor with the norm ratio at the edge of its band gives about 0.103); a test builds that case.
 Mutations, all red: the executor job not shielded, `generate` and `prepare` ignoring a cancellation before they start, the task's cancellation not setting the flag, the slot not released on cancellation, generation continuing after cancellation (plain and streamed), and for the check the relative bound removed, the norm bound removed, each bound widened, the norm ratio not required and not computed.
 The four captures were run through `check_encoder.py` again to get the norm ratios; all four pass the verdict.
+
+## Review round 4: host memory of the float32 pixel path (PR 913)
+
+Question from Copilot's fourth summary: can the float32 path exceed the memory budget? Answered by measuring, with `scripts/unlimited_svg/measure_memory.py` (one image per process; VmHWM reset between stages through /proc/self/clear_refs; torch profiler memory events for the peak of tensor allocations). CPU only, no lease. Host: 16 cores, 255 GB, load average 10 to 26 while the runs went (other agents were running; the host was not idle, so seconds are loose and sizes are what to read). Torch 2.7.0 CPU, Pillow 10.4, 8 threads. Sizes below are MiB (2^20 bytes), as the script reports them.
+
+What the budget is. There is no setting that bounds the whole encoder path. The only memory setting is `bias_budget` (`DEFAULT_BIAS_BUDGET`, 1.5 GB, that is 1,431 MiB), which bounds the attention bias built at once. The card said to budget "several GB". This round adds `IMAGE_STAGE_BUDGET` (the same 1.5 GB) for the image path before the encoder, and the card now states measured figures.
+
+Float32 pixels against bfloat16 first (rgba = RGBA PNG, the mode with the most copies; encoder bfloat16, weights loaded, image held through the encode as the server holds it):
+
+| image | pipeline | pixel step, peak tensors (MiB) | encode, peak tensors (MiB) | process peak resident (MiB) |
+|---|---|---|---|---|
+| 6,324 x 6,324 (40 M pixels, the default limit) | float32 (now) | 144 | 1,184 | 2,193 |
+| 6,324 x 6,324 | bfloat16 first (before round 1) | 144 | 1,184 | 2,199 |
+| 10,000 x 10,000 (100 M pixels, the settings' ceiling) | float32 (now) | 144 | 1,184 | 2,360 |
+| 10,000 x 10,000 | bfloat16 first | 144 | 1,184 | 2,427 |
+
+The float32 step does not raise the peak. `to_tensor` always works on the padded 2,048 x 2,048 image, so its float32 tensors (48 MiB each, three alive at the peak) do not depend on the size of the upload, and the encoder still receives bfloat16 (the cast happens before the tower). The differences in resident peak (6 and 67 MiB) are allocator noise: the tensor peaks are equal.
+
+Two real findings that the question led to:
+1. A float32 encoder (`Encoder.load(..., dtype=torch.float32)`; the server does not use it) exceeded the bias budget. `slices_per_call` counted two bytes an element, so two heads of 1.07 GB each (2.15 GB) were built at once against 1.5 GB. Measured, 6,324 pixel image: encode peak tensors 2,368 MiB before the change, 1,332 MiB after (one head at a time). The count now takes the element size from the tensor.
+2. The image path before the encoder was the largest transient at the ceiling. For a 10,000 x 10,000 RGBA image it peaked at 1,828 MiB resident (1,624 MiB above an idle process, no weights loaded) because `ImageOps.exif_transpose` and `convert("RGBA")` each copied the 400 MB image for no reason, and `convert("RGB")` copies an RGB one. `prepare_image` now skips those copies when there is nothing to turn and the mode already fits (the output is byte-equal to the old output on RGB, RGBA, L, LA, P with transparency and three EXIF turns of PNG and JPEG). The peak fell to 1,065 MiB resident (861 MiB above idle), and to 371 MiB above idle for 6,324 x 6,324 (651 MiB before).
+
+The pixel limits stay as they are. At the settings' ceiling the image path now takes 861 MiB of the 1,431 MiB budget (measured), and the whole process peaks at 2,360 MiB.
+
+Encoder check, four captures, re-run after the change (cosine, relative error, norm ratio; projector, embeds equal to four digits): shapes 0.9997, 0.0254, 1.0007; chart 0.9994, 0.0353, 0.9989; icon 0.9990, 0.0455, 0.9999; flow 0.9984, 0.0574, 0.9999. All four pass the verdict at 0.995, 0.10 and 1 plus or minus 0.02. The numbers equal the round 3 numbers.
+
+Tests: `test_every_bias_the_attention_builds_fits_the_budget_in_the_dtype_it_runs_in` (the bias tensors the attention builds, both dtypes; red before the fix for float32), `test_slices_per_call_counts_the_element_size`, `test_the_largest_allowed_image_keeps_the_image_path_inside_its_budget` (a real measurement in a child process: the 6,324 x 6,324 RGBA image against `IMAGE_STAGE_BUDGET`, and the same bytes per pixel scaled to the ceiling's 100 M pixels; the scaling errs high, 0.97e9 bytes against the measured 861 MiB, which is 0.90e9 bytes), `test_the_prepared_image_is_the_same_whether_or_not_the_copies_are_skipped`, `test_prepare_image_does_not_change_the_image_it_is_given`. The measured test takes about 4 s.
+Mutations: slices_per_call ignoring the element size (red); the exif copy and the RGBA copy both put back (red, 1.70 GB at the ceiling against 1.5 GB); orientation ignored (red); only one of the two copies put back stays green (each alone stays under the budget).
+Not measured: the decoder's host memory, JPEG, WebP, GIF and BMP decoding (PNG only), and a host with nothing else running.

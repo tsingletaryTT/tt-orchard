@@ -8,6 +8,7 @@ Status: the host-router path of the port (host router, SDPA decode, bf16 experts
 | `check_mirror.py` | compares the mirror with a Hugging Face capture layer by layer (free-running, teacher-forced, routing agreement, logits, 8 decode steps) | no |
 | `ttnn_port.py` | the ttnn port, `UnlimitedSVGPort` (one chip; the encoder stays on the host and `prefill` takes the merged embeddings) | yes |
 | `fake_ttnn.py` | a torch stand-in for the ttnn calls the port makes, so its logic runs on the CPU | no |
+| `measure_memory.py` | host memory of the image path and the encoder for one image (resident peak per stage, peak tensor memory), float32 against bfloat16-first pixels; CPU only | no |
 | `hw_test.py` | prefill on a capture, per-layer comparison, 8 teacher-forced decode steps, one JSON result and a verdict | yes |
 
 The captures come from `hf_capture.py` (kept outside the repository with the weights and the images). The CPU tests are `tests/test_unlimited_svg_port.py`.

@@ -45,7 +45,7 @@ Turning a logo, icon, chart, diagram or similar flat image into an editable SVG,
 - Tenstorrent hardware: one free Blackhole chip
 - 1 GB hugepages mounted at `/dev/hugepages-1G`
 - SFPI 7.85.0 or newer on the host (the version `ttnn` 0.80.0 declares)
-- Host memory: the image encoder at 2,048 by 2,048 builds attention bias in chunks of at most 1.5 GB; budget several GB of free memory beyond the 6.7 GB checkpoint read
+- Host memory: the image encoder at 2,048 by 2,048 builds attention bias in chunks of at most 1.5 GB (`bias_budget`, counted in the dtype the encoder runs in; the server runs bfloat16). The image path before the encoder is held to the same 1.5 GB (`IMAGE_STAGE_BUDGET`). Measured on a CPU host (16 cores) under a load average of 10 to 26, so timings are loose and sizes are not; one image per process, encoder weights loaded; sizes in MiB (2^20 bytes). A 6,324 by 6,324 RGBA PNG, the largest the default limits allow (40,000,000 pixels), peaked at 2,193 MiB resident, and the encoder's tensors peaked at 1,184 MiB. A 10,000 by 10,000 RGBA PNG, the largest the settings can allow (`UNLIMITED_SVG_MAX_PIXELS=100000000`), peaked at 2,360 MiB, and its image stage before the encoder peaked at 797 MiB above the process with the weights loaded. The pixel tensor the encoder receives is 2,048 by 2,048 whatever the upload. The float32 pixel step holds 144 MiB of tensors at its peak, the same as the bfloat16-first code it replaced. Budget about 3 GiB of free host memory for the encoder and one image, beyond what the decoder and the 6.7 GB checkpoint read use (the decoder's host memory was not measured).
 - About 7 GB of free disk for the checkpoint, and the Python environment `install.sh` builds
 
 ## Quickstart
