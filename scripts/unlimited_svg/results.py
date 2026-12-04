@@ -10,6 +10,10 @@ An older result file at `--out` must never stand for a run that did not finish. 
   * Ctrl-C and SIGTERM write `interrupted` and a failing verdict, and exit 130 and 143 (see `interrupts.py`);
   * a `SystemExit` raised inside the run writes a failing verdict too.
 
+The heavy imports (torch, ttnn, PIL, tokenizers, safetensors) happen inside the recorded run in every script, never at the top of the file: an
+ImportError at the top would end the script before the old file is moved and before any result is written
+(`tests/test_unlimited_svg_import_failures.py` runs each script with a module blocked).
+
 `hw_test.py`, `bench_decode.py` and `check_reuse.py` follow the same rule with a device to close in between; they keep their own code for it.
 """
 import json

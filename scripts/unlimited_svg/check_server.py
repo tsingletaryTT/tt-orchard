@@ -26,7 +26,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-import torch
+# torch, ttnn, PIL, tokenizers and safetensors are imported inside the recorded run, never here: an ImportError at the top would end the script before
+# the older --out is moved aside and before a result is written (see results.py).
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -143,6 +144,7 @@ def post_json(url, body: bytes, timeout):
 
 
 def _run(a, res) -> int:
+    import torch
     import cpu_decoder
     import unlimited_svg_asgi as S
     import unlimited_svg_encoder as E

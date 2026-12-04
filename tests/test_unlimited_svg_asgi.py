@@ -1742,3 +1742,89 @@ def test_a_device_that_fails_to_close_at_shutdown_is_reported_as_a_failed_shutdo
     assert "device busy on close" in err and "may still be open" in err
     assert S.LOCK.acquire(blocking=False), "the slot was left held after a failed close"
     S.LOCK.release()
+
+
+# ---- a start-up that is cancelled while the port builds (review of PR 913, round 12) --------------------------------------------------------
+
+def _blocked_build_world(tmp_path, monkeypatch):
+    """The real `startup` over a fake ttnn, with a port build that blocks until the test lets it go."""
+    mdir = _startup_dir(tmp_path)
+    closed = _fake_ttnn(monkeypatch)
+    building, release = threading.Event(), threading.Event()
+
+    def build(*a, **k):
+        building.set()
+        assert release.wait(30)
+        return object()
+    _modules(monkeypatch, build)
+    monkeypatch.setenv("UNLIMITED_SVG_MODEL_DIR", str(mdir))
+    S.STATE.clear()
+    return closed, building, release
+
+
+def _wait_for(cond, seconds=10):
+    deadline = time.time() + seconds
+    while time.time() < deadline and not cond():
+        time.sleep(0.02)
+    return cond()
+
+
+def test_a_start_up_cancelled_while_the_port_builds_closes_the_device_it_opened_once(tmp_path, monkeypatch):
+    """The start-up runs in an executor thread. Cancelling the lifespan task does not stop that thread, so it went on to open the chip and return a
+    close function that nobody held."""
+    closed, building, release = _blocked_build_world(tmp_path, monkeypatch)
+    sent = []
+
+    async def go():
+        inbox = asyncio.Queue()
+
+        async def receive():
+            return await inbox.get()
+
+        async def send(msg):
+            sent.append(msg["type"])
+        life = asyncio.ensure_future(S.app({"type": "lifespan"}, receive, send))
+        await inbox.put({"type": "lifespan.startup"})
+        while not building.is_set():
+            await asyncio.sleep(0.02)
+        life.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await life
+        assert closed == [], "the device was closed before the build ended"
+        release.set()
+        for _ in range(500):
+            if closed:
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.3)                                    # a second close, if there were one, would show here
+    try:
+        run_in_own_loop(go)
+    finally:
+        release.set()
+    assert closed == ["dev"], closed
+    assert "lifespan.startup.complete" not in sent
+    S.STATE.clear()
+
+
+def test_a_start_up_that_finished_just_before_the_cancel_is_closed_by_the_cancel(monkeypatch):
+    """The other order: the thread has already delivered its close function when the cancel arrives."""
+    closed = []
+    hand = S._StartupHandoff()
+    assert S._deliver_startup(hand, lambda: closed.append("c")) is not None
+    S._abandon_startup(hand)
+    S._abandon_startup(hand)                                        # a second cancel does nothing more
+    assert closed == ["c"]
+
+
+def test_a_start_up_that_ends_after_the_cancel_closes_its_own_device(monkeypatch):
+    closed = []
+    hand = S._StartupHandoff()
+    S._abandon_startup(hand)                                        # the cancel came first
+    assert S._deliver_startup(hand, lambda: closed.append("c")) is None
+    assert closed == ["c"]
+
+
+def test_a_start_up_that_is_not_cancelled_hands_its_close_function_to_the_lifespan_and_shutdown_closes_once(monkeypatch):
+    closed = []
+    sent = _lifespan(monkeypatch, lambda a: (lambda: closed.append("c")), "lifespan.startup", "lifespan.shutdown")
+    assert [t for t, _ in sent] == ["lifespan.startup.complete", "lifespan.shutdown.complete"] and closed == ["c"]

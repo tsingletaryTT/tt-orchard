@@ -24,7 +24,8 @@ import sys
 import time
 from pathlib import Path
 
-import torch
+# torch, ttnn, PIL, tokenizers and safetensors are imported inside the recorded run, never here: an ImportError at the top would end the script before
+# the older --out is moved aside and before a result is written (see results.py).
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -32,10 +33,11 @@ sys.path.insert(0, str(ROOT / "pkgsrc" / "runtime"))
 sys.path.insert(0, str(ROOT / "pkgsrc" / "server"))
 
 import results  # noqa: E402
-import unlimited_svg_encoder as enc  # noqa: E402
 
 
-def to_tensor_bf16_early(padded) -> torch.Tensor:
+def to_tensor_bf16_early(padded):
+    import torch
+    import unlimited_svg_encoder as enc
     """`to_tensor` as it was before review round 1 of PR 913: float32 scaling and then the cast to bfloat16 inside the function."""
     buf = torch.frombuffer(bytearray(padded.tobytes()), dtype=torch.uint8).reshape(enc.IMAGE_SIZE, enc.IMAGE_SIZE, 3)
     x = buf.permute(2, 0, 1).float() / 255.0
@@ -111,6 +113,8 @@ def main(argv=None) -> int:
 
 
 def _run(a, out) -> int:
+    import torch
+    import unlimited_svg_encoder as enc
     torch.set_num_threads(a.threads)
     import unlimited_svg_asgi as srv
 

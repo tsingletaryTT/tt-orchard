@@ -347,6 +347,43 @@ def _close_after_failure(close):
                          "and the lease and any reset of the chip are the operator's\n")
 
 
+class _StartupHandoff:
+    """Who closes the device when the start-up thread and the awaiting lifespan task part ways. Cancelling the task does not stop the thread (an
+    executor thread cannot be cancelled), so the thread can finish opening the chip after nobody is waiting for it. Exactly one side closes it, decided
+    under `lock`: the thread when the cancel came first, the cancel when the thread had already delivered its close function."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.closer = None
+
+
+def _deliver_startup(hand, close):
+    """Called in the start-up thread with the close function of a finished start-up. Returns it when the lifespan is still waiting. When the lifespan
+    was cancelled first, closes the device here and returns None."""
+    with hand.lock:
+        if not hand.cancelled:
+            hand.closer = close
+            return close
+    _close_after_failure(close)
+    return None
+
+
+def _abandon_startup(hand):
+    """Called when the lifespan task is cancelled while the start-up runs. A start-up that has already delivered its close function is closed now;
+    one that is still running will see `cancelled` and close itself."""
+    with hand.lock:
+        hand.cancelled = True
+        close, hand.closer = hand.closer, None
+    if close is not None:
+        _close_after_failure(close)
+
+
+def _startup_thread(a, hand):
+    """The executor job of the lifespan: `startup(a)`, then the hand-off. A start-up that fails closes its own device (see `startup`)."""
+    return _deliver_startup(hand, startup(a))
+
+
 def startup(a):
     """Download the weights if needed, read the tokenizer and config, build the host encoder, open the chip and load the decoder.
     Returns a function that closes everything."""
@@ -896,8 +933,12 @@ async def app(scope, receive, send):
         while True:
             msg = await receive()
             if msg["type"] == "lifespan.startup":
+                hand = _StartupHandoff()
                 try:
-                    close = await asyncio.get_running_loop().run_in_executor(None, startup, settings())
+                    close = await asyncio.get_running_loop().run_in_executor(None, _startup_thread, settings(), hand)
+                except asyncio.CancelledError:
+                    _abandon_startup(hand)          # the thread goes on; whichever side is second closes the device (see _StartupHandoff)
+                    raise
                 except BaseException as exc:  # noqa: BLE001
                     sys.stderr.write(f"serve: start-up failed: {type(exc).__name__}: {exc}\n")
                     await send({"type": "lifespan.startup.failed", "message": f"{type(exc).__name__}: {exc}"})

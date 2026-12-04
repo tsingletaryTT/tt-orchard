@@ -22,7 +22,8 @@ import sys
 import time
 from pathlib import Path
 
-import torch
+# torch, ttnn, PIL, tokenizers and safetensors are imported inside the recorded run, never here: an ImportError at the top would end the script before
+# the older --out is moved aside and before a result is written (see results.py).
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pkgsrc" / "runtime"))
@@ -55,13 +56,15 @@ NORM_RATIO_BAND = 0.02
 EXACT_ROWS = "BOS, newline rows, separator and the two text rows"
 
 
-def cmp(a: torch.Tensor, b: torch.Tensor) -> dict:
+def cmp(a, b) -> dict:
+    import torch
     a2, b2 = a.double().flatten(), b.double().flatten()
     return {"cos": float(torch.nn.functional.cosine_similarity(a2, b2, dim=0)), "rel": float((a2 - b2).norm() / b2.norm()),
             "maxabs": float((a2 - b2).abs().max()), "norm_ratio": float(a2.norm() / b2.norm()), "bit_equal": bool(torch.equal(a, b)), "shape": list(a.shape)}
 
 
-def structure(emb: torch.Tensor, ref: torch.Tensor) -> dict:
+def structure(emb, ref) -> dict:
+    import torch
     """Rows that come straight from a table (the embedding rows, `image_newline`, `view_seperator`) must equal the reference bit for bit."""
     n = ref.shape[0]
     newline_rows = [1 + 33 * r + 32 for r in range(32)]
@@ -116,6 +119,7 @@ def main(argv=None) -> int:
 
 
 def _run(a, res) -> int:
+    import torch
     if a.threads:
         torch.set_num_threads(a.threads)
     import unlimited_svg_encoder as E
