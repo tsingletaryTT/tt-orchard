@@ -14,8 +14,11 @@ from __future__ import annotations
 # Found with a fault run on 2026-11-23: a scratch copy of main with one fault of each kind (a module with raw file access, an unchecked
 # float, direct sqlite use and an unregistered reader; a new flag the README does not name; a home path in a skill file and in a package
 # template; a malformed change fragment), then one full suite. The ten failures that run produced named the first eight entries below.
-# tests/test_claude_md_size.py is listed because it checks a repository-wide file size that every change to CLAUDE.md can break. The last
-# two come from the scanner check in tests/test_tier_lists.py, which found test files that walk the source tree.
+# tests/test_claude_md_size.py is listed because it checks a repository-wide file size that every change to CLAUDE.md can break. The
+# entries for test_runaway and test_block_family_authoring_skill come from the scanner check in tests/test_tier_lists.py, which found test
+# files that walk the source tree; so does tests/test_unlimited_svg_collect_without_torch.py, the last entry. That check globs
+# scripts/unlimited_svg and tests/, so a new script module or a test file that imports torch without a guard can fail it while no test of
+# that code does.
 WHOLE_REPO: dict[str, tuple[str, ...]] = {
     "tests/test_finite_ratchet.py": (),
     "tests/test_hardening_ratchet.py": (),
@@ -33,6 +36,7 @@ WHOLE_REPO: dict[str, tuple[str, ...]] = {
         "test_the_host_only_list_names_files_that_still_exist_and_still_call_get_tensor",
         "test_the_scan_does_see_the_three_known_readers",
     ),
+    "tests/test_unlimited_svg_collect_without_torch.py": (),
 }
 
 # Test files the scanner check flags that are not guards, with the reason.
