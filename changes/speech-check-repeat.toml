@@ -1,0 +1,2 @@
+target = "0.9.215"
+summary = "speech-check --repeat N and --max-seconds S send one request N more times and record each time, the median and any stall."
