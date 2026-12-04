@@ -1,0 +1,4 @@
+target = "0.9.216"
+summary = "tiny Qwen4 checkpoints and the franken write for transformers' own qwen4 and qwen4_moe classes (--family, --target qwen4_text, a long prompt that must change the indexer logits); the shim text says it is for qwen4_exp only (issue 904)."
+kind = "feature"
+pr = 912
