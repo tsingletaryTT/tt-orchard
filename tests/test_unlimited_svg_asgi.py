@@ -68,6 +68,8 @@ class Script:
         self.resets = self.prefills = 0
         self.fed = []
         self.prefill_shapes = []
+        self.calls = []                          # every call the server made, in order: "reset", "prefill", "enable_trace", "decode_static(traced)"
+        self.unusable = None                     # the port's own attribute: a reason string once a trace failure could not be recovered from
 
     def _logits(self, i):
         x = torch.zeros(VOCAB)
@@ -79,13 +81,24 @@ class Script:
     def reset(self):
         self.resets += 1
         self.fed = []
+        self.calls.append("reset")
 
     def prefill(self, embeds):
         self.prefills += 1
         self.prefill_shapes.append(tuple(embeds.shape))
+        self.calls.append("prefill")
+        self.trace_live = False                  # like the port: a prefill drops the trace
         return self._logits(0)
 
-    def decode(self, token):
+    def enable_trace(self):
+        self.calls.append("enable_trace")
+        self.trace_live = True
+
+    def decode_static(self, token, traced=False):
+        """The only decode call the server may make (the port's `decode` is the legacy host-router path, which the server no longer uses)."""
+        self.calls.append(f"decode_static({'traced' if traced else 'eager'})")
+        if traced and not getattr(self, "trace_live", False):
+            raise ValueError("no complete trace: call enable_trace()")        # the port's own refusal
         self.fed.append(token)
         return self._logits(len(self.fed))
 
@@ -546,10 +559,10 @@ def test_cancelling_during_the_image_preparation_frees_the_slot(server):
 class _SlowScript(Script):
     steps = 0                                                                # every decode step of every request
 
-    def decode(self, token):
+    def decode_static(self, token, traced=False):
         _SlowScript.steps += 1
         time.sleep(0.05)
-        return super().decode(token)
+        return super().decode_static(token, traced)
 
 
 def test_cancelling_during_generation_stops_it_and_frees_the_slot(server):
@@ -821,9 +834,9 @@ def test_an_infinite_logit_is_refused_too(server):
 
 def test_a_client_that_leaves_while_the_model_generates_stops_it_and_frees_the_slot(server):
     class Slow(Script):
-        def decode(self, token):
+        def decode_static(self, token, traced=False):
             time.sleep(0.05)
-            return super().decode(token)
+            return super().decode_static(token, traced)
     slow = Slow(server.tok.encode("<svg>" + "x" * 400 + "</svg>").ids)
     S.STATE["decoder"] = slow
     t0 = time.time()
@@ -844,9 +857,9 @@ def test_a_client_that_leaves_while_the_image_is_prepared_frees_the_slot(server)
 
 def test_a_streaming_client_that_leaves_frees_the_slot(server):
     class Slow(Script):
-        def decode(self, token):
+        def decode_static(self, token, traced=False):
             time.sleep(0.05)
-            return super().decode(token)
+            return super().decode_static(token, traced)
     S.STATE["decoder"] = Slow(server.tok.encode("<svg>" + "x" * 400 + "</svg>").ids)
     t0 = time.time()
     drive("POST", "/v1/chat/completions", ask(stream=True), disconnect_after=0.5)
@@ -939,9 +952,8 @@ def test_start_up_wires_the_encoder_and_the_port_and_serves_a_request(tmp_path, 
     close = S.startup(a)
     try:
         assert S.STATE["eos"] == {255} and S.STATE["max_len"] == 128 and S.STATE["limits"]["max_pixels"] == 40_000_000
-        s, _, resp = chat(ask(max_tokens=4, return_token_ids=True), limit_wait=600)
-        assert s == 200, resp
-        got = resp["choices"][0]["token_ids"]
+        # The reference port is built and run before the server's first request: the stand-in refuses a new buffer while a trace is live (as the chip would),
+        # and the server's first request leaves its trace live.
         ref = ttnn_port.UnlimitedSVGPort(fake_ttnn.FakeDevice(), str(mdir / "model-00001-of-000001.safetensors"), max_len=128, n_layers=2, log=lambda *x: None)
         lg, want = ref.prefill(Enc().embeds(None)), []
         for _ in range(4):
@@ -950,7 +962,11 @@ def test_start_up_wires_the_encoder_and_the_port_and_serves_a_request(tmp_path, 
                 break
             want.append(t)
             lg = ref.decode(t)
+        s, _, resp = chat(ask(max_tokens=4, return_token_ids=True), limit_wait=600)
+        assert s == 200, resp
+        got = resp["choices"][0]["token_ids"]
         assert got[:len(want)] == want and len(got) >= 1
+        assert S.STATE["decoder"].moe_decode == "sparse" and S.STATE["decoder"].trace_id is not None          # the real port ran its traced path
         s2, _, again = chat(ask(max_tokens=4, return_token_ids=True), limit_wait=600)
         assert again["choices"][0]["token_ids"] == got                                     # a second request starts from a clean position
     finally:
@@ -966,7 +982,7 @@ def test_a_port_that_fails_to_load_closes_the_device_and_the_error_reaches_the_c
     (mdir / "config.json").write_text(json.dumps({"language_config": {"eos_token_id": 1}}))
     closed = []
     fake = types.ModuleType("ttnn")
-    fake.open_device = lambda device_id=0: "dev"
+    fake.open_device = lambda device_id=0, **kw: "dev"
     fake.close_device = lambda dev: closed.append(dev)
     monkeypatch.setitem(sys.modules, "ttnn", fake)
 
@@ -1054,3 +1070,123 @@ def test_a_one_pixel_wide_or_high_image_is_served_and_not_a_500(server, size):
     s, _, r = chat(ask(url=data_url(png(size=size))))
     assert s == 200, (s, r)
     assert server.dec.prefills == 1 and r["choices"][0]["message"]["content"] == server.svg
+
+
+# ---- the traced per-request sequence (PR 911 as merged) ------------------------------------------------------------------------
+
+def test_every_request_runs_reset_prefill_enable_trace_and_then_traced_steps_in_that_order(server):
+    """The port's rules: `prefill` drops a live trace, `enable_trace` captures it again, and a traced step without a trace is refused. So each request
+    must be reset, prefill, enable_trace, then one traced step per token after the first. Two requests in a row show that the trace is captured again."""
+    for _ in range(2):
+        assert chat(ask())[0] == 200
+    n_steps = len(server.dec.ids)                             # the first token comes from the prefill's logits; each token, the last one included, then takes a step
+    one = ["reset", "prefill", "enable_trace"] + ["decode_static(traced)"] * n_steps
+    assert n_steps >= 2 and server.dec.calls == one + one
+
+
+def test_a_prefill_that_ends_the_text_does_not_capture_a_trace(server):
+    """A first token that is the end token, or a limit of one token, needs no decode step, so no capture (about 30 to 90 ms on the chip) is paid."""
+    S.STATE["decoder"] = Script([])                           # the logits of the prefill already name the end token
+    assert chat(ask())[0] == 200
+    assert S.STATE["decoder"].calls == ["reset", "prefill"]
+    S.STATE["decoder"] = Script(server.dec.ids)
+    assert chat(ask(max_tokens=1))[0] == 200
+    assert S.STATE["decoder"].calls == ["reset", "prefill"]
+
+
+def test_a_streamed_request_uses_the_same_sequence(server):
+    s, _, _ = chat(ask(stream=True))
+    assert s == 200
+    assert server.dec.calls[:3] == ["reset", "prefill", "enable_trace"] and set(server.dec.calls[3:]) == {"decode_static(traced)"}
+
+
+def test_no_eager_or_legacy_decode_is_called(server):
+    """An eager step releases the trace, and the legacy `decode` reads back to the host at every layer. The server uses neither."""
+    assert chat(ask())[0] == 200
+    assert not any("eager" in c for c in server.dec.calls) and not hasattr(server.dec, "decode")
+
+
+def test_a_port_that_is_unusable_makes_the_server_refuse_with_a_clear_error_and_not_serve(server):
+    server.dec.unusable = "begin_trace_capture failed (RuntimeError('boom')); the chip may be in capture mode"
+    s, _, r = chat(ask())
+    msg = r["error"]["message"]
+    assert s == 503 and "unusable" in msg and "restart" in msg
+    assert "boom" not in msg and "begin_trace_capture" not in msg           # the reason is for the log, not for the client
+    assert server.dec.calls == []                                            # nothing was put on the device
+    assert S.LOCK.acquire(blocking=False)
+    S.LOCK.release()
+    s2, _, r2 = chat(ask(stream=True))
+    assert s2 == 503 and server.dec.calls == []
+
+
+def test_health_says_so_when_the_port_is_unusable(server):
+    s, _, raw = drive("GET", "/health")
+    assert s == 200 and json.loads(raw)["status"] == "ok"
+    server.dec.unusable = "release of trace 3 failed"
+    s, _, raw = drive("GET", "/health")
+    r = json.loads(raw)
+    assert s == 503 and r["status"] == "unusable" and "restart" in r["detail"] and "trace 3" not in raw.decode()
+
+
+def test_a_request_that_makes_the_port_unusable_fails_and_the_next_one_is_refused(server):
+    class Breaks(Script):
+        def enable_trace(self):
+            self.unusable = "capture of trace 1 failed and releasing it failed too"
+            raise RuntimeError("capture failed")
+    S.STATE["decoder"] = Breaks(server.dec.ids)
+    s, _, r = chat(ask())
+    assert s == 500 and "capture failed" not in json.dumps(r)
+    before = list(S.STATE["decoder"].calls)
+    s, _, r = chat(ask())
+    assert s == 503 and "unusable" in r["error"]["message"]
+    assert S.STATE["decoder"].calls == before                                # the second request touched nothing
+
+
+def test_the_unusable_reason_is_written_to_the_server_log_once(server, capsys):
+    server.dec.unusable = "release of trace 9 failed (RuntimeError('x'))"
+    chat(ask())
+    chat(ask())
+    err = capsys.readouterr().err
+    assert err.count("trace 9") == 1
+
+
+def test_start_up_opens_the_device_with_a_trace_region_and_builds_the_sparse_port(tmp_path, monkeypatch):
+    """A trace needs a trace region on the device, and the traced step needs `moe_decode="sparse"` (the only mode run on the chip with the sequence)."""
+    import types
+    mdir = tmp_path / "m"
+    mdir.mkdir()
+    (mdir / "model-00001-of-000001.safetensors").write_bytes(b"")
+    byte_tokenizer().save(str(mdir / "tokenizer.json"))
+    (mdir / "config.json").write_text(json.dumps({"language_config": {"eos_token_id": 1}}))
+    seen = {}
+    fake = types.ModuleType("ttnn")
+
+    def open_device(device_id=0, **kw):
+        seen["open"] = (device_id, kw)
+        return "dev"
+    fake.open_device, fake.close_device = open_device, lambda dev: None
+    monkeypatch.setitem(sys.modules, "ttnn", fake)
+
+    class Enc:
+        @staticmethod
+        def load(*a):
+            return "encoder"
+
+    def port(dev, path, **kw):
+        seen["port"] = kw
+        raise RuntimeError("stop here")
+    monkeypatch.setattr(S, "_load_module", lambda name: types_ns(Encoder=Enc) if name == "unlimited_svg_encoder" else types_ns(UnlimitedSVGPort=port))
+    S.STATE.clear()
+    with pytest.raises(RuntimeError, match="stop here"):
+        S.startup(S.settings({"UNLIMITED_SVG_MODEL_DIR": str(mdir)}))
+    assert seen["open"][1] == {"trace_region_size": 256 * 1024 * 1024}      # the 256 MB the chip runs used
+    assert seen["port"]["moe_decode"] == "sparse"
+    S.STATE.clear()
+
+
+def test_the_trace_region_is_a_setting_with_bounds():
+    assert S.settings({})["trace_region_mb"] == 256
+    assert S.settings({"UNLIMITED_SVG_TRACE_REGION_MB": "512"})["trace_region_mb"] == 512
+    for bad in ("0", "63", "4097", "x", "-5"):
+        with pytest.raises(ValueError):
+            S.settings({"UNLIMITED_SVG_TRACE_REGION_MB": bad})

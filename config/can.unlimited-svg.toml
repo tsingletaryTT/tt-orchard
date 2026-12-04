@@ -2,8 +2,9 @@
 #   tt-orchard can stage config/can.unlimited-svg.toml --out <new directory>/unlimited-svg-blackhole
 # Paths are relative to the directory the command runs in (or --base).
 #
-# The decoder port `scripts/unlimited_svg/ttnn_port.py` is shipped as it is on this branch; whatever version is merged when the can is built goes into
-# the bundle (the decode-speed work changes that file, not this spec).
+# The decoder port `scripts/unlimited_svg/ttnn_port.py` is shipped as it is in the tree (PR 911: sparse MoE decode and the trace). The server builds it with
+# moe_decode="sparse" and drives it per request with reset, prefill, enable_trace and decode_static(traced=True); the spec names no decode mode of its own.
+# The boot check's rate floor below stays a liveness floor: no rate through the server has been measured yet.
 
 [can]
 name = "unlimited-svg-blackhole"

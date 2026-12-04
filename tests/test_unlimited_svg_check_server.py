@@ -71,3 +71,29 @@ def test_a_server_that_never_starts_fails_within_the_bound():
     finally:
         release.set()
         st.thread.join(timeout=5)
+
+
+# ---- the CPU stand-in follows the port's trace rules (the server now calls enable_trace and decode_static) --------------------------------
+
+def _cpu_decoder():
+    pytest.importorskip("safetensors", reason="safetensors is not installed (cpu_decoder imports mirror, which reads safetensors)")
+    import cpu_decoder
+    dec = object.__new__(cpu_decoder.CpuDecoder)            # no weights: only the call rules are under test
+    dec.dtype, dec.max_len, dec.pos, dec.trace_live = None, 64, 0, False
+    return cpu_decoder, dec
+
+
+def test_the_cpu_decoder_refuses_a_traced_step_without_a_capture_and_a_prefill_drops_the_capture():
+    import torch
+    cpu_decoder, dec = _cpu_decoder()
+    dec.pos = 5
+    with pytest.raises(ValueError, match="enable_trace"):
+        dec.decode_static(1, traced=True)
+    dec.enable_trace()
+    assert dec.trace_live and cpu_decoder.CpuDecoder.unusable is None
+    dec.m = type("M", (), {"forward": lambda self, e, p: e, "logits": lambda self, h: torch.zeros(3)})()
+    dec.dtype = torch.float32
+    dec.prefill(torch.zeros(4, 2))
+    assert not dec.trace_live                                # the prefill released it, as the port's does
+    with pytest.raises(ValueError, match="enable_trace"):
+        dec.decode_static(1, traced=True)

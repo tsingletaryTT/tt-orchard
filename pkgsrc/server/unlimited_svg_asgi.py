@@ -35,6 +35,11 @@ Settings come from the environment (uvicorn passes no flags):
     UNLIMITED_SVG_MAX_IMAGE_BYTES  largest decoded image file (default 16 MiB, at most 64 MiB)
     UNLIMITED_SVG_MAX_PIXELS       most pixels in the image, width times height (default 40,000,000, at most 100,000,000)
     UNLIMITED_SVG_MAX_SIDE         longest side in pixels (default 12,000, at most 30,000)
+    UNLIMITED_SVG_TRACE_REGION_MB  the device's trace region in MB (default 256, the size the chip runs used; from 64 to 4096)
+
+The decoder runs from a ttnn trace (PR 911's port, `moe_decode="sparse"`). Each request calls `reset()`, `prefill(embeds)`, `enable_trace()` (once the first
+token needs a step) and then `decode_static(token, traced=True)` per token. If the port reports itself unusable (`port.unusable`, set when a failed trace
+capture or release could not be undone) the server answers 503 to every chat request and to /health, and stays that way until it is restarted.
 
 The device opens when the server starts (the ASGI lifespan) and closes when it stops.
 """
@@ -89,7 +94,8 @@ def settings(environ=None):
          "max_len": _env_int(e, "UNLIMITED_SVG_MAX_LEN", 8192, 1280, CEIL["max_len"]),
          "max_image_bytes": _env_int(e, "UNLIMITED_SVG_MAX_IMAGE_BYTES", 16 << 20, 1, CEIL["max_image_bytes"]),
          "max_pixels": _env_int(e, "UNLIMITED_SVG_MAX_PIXELS", 40_000_000, 1, CEIL["max_pixels"]),
-         "max_side": _env_int(e, "UNLIMITED_SVG_MAX_SIDE", 12_000, 1, CEIL["max_side"])}
+         "max_side": _env_int(e, "UNLIMITED_SVG_MAX_SIDE", 12_000, 1, CEIL["max_side"]),
+         "trace_region_mb": _env_int(e, "UNLIMITED_SVG_TRACE_REGION_MB", 256, 64, 4096)}
     if a["max_len"] % 128:
         raise ValueError("UNLIMITED_SVG_MAX_LEN must be a multiple of 128 (the decoder's attention key chunk)")
     a["max_tokens"] = _env_int(e, "UNLIMITED_SVG_MAX_TOKENS", 4096, 1, a["max_len"])
@@ -319,16 +325,18 @@ def startup(a):
     enc_s = time.time() - t0
     port_mod = _load_module("unlimited_svg_port")
     import ttnn
-    dev = ttnn.open_device(device_id=0)
+    dev = ttnn.open_device(device_id=0, trace_region_size=a["trace_region_mb"] << 20)      # the decode is replayed from a trace, which needs a trace region
     t0 = time.time()
     try:
-        dec = port_mod.UnlimitedSVGPort(dev, str(weights[0]), max_len=a["max_len"], log=lambda *_: None)
+        # "sparse" is the mode that ran with this call sequence on a chip (PR 911): the device routes and only the six chosen experts of a layer are read.
+        dec = port_mod.UnlimitedSVGPort(dev, str(weights[0]), max_len=a["max_len"], moe_decode="sparse", log=lambda *_: None)
     except BaseException:
         ttnn.close_device(dev)
         raise
     STATE["decoder"] = dec
     print(json.dumps({"event": "ready", "model": MODEL_ID, "chips": 1, "mesh": "1x1", "max_len": a["max_len"], "encoder_load_seconds": round(enc_s, 1),
-                      "decoder_load_seconds": round(time.time() - t0, 1), "decoding": "greedy", "limits": STATE["limits"]}), flush=True)
+                      "decoder_load_seconds": round(time.time() - t0, 1), "decoding": "greedy", "moe_decode": "sparse", "traced": True,
+                      "trace_region_mb": a["trace_region_mb"], "limits": STATE["limits"]}), flush=True)
 
     def close():
         ttnn.close_device(dev)
@@ -391,10 +399,14 @@ def generate(embeds, r, timings, cancelled=None):
     limit = min(r["max_tokens"], STATE["max_len"] - n_prompt)
     if limit < 1:
         raise RequestError(f"the prompt is {n_prompt} tokens and the context limit is {STATE['max_len']}")
+    # The port's sequence for a traced decode (PR 911): `reset` empties the cache in place and allocates nothing, `prefill` allocates and so drops any live
+    # trace, `enable_trace` captures it again, and each later token is one replay. The capture waits for the first token that needs a step, so a prompt
+    # whose first token ends the text does not pay for one.
     dec.reset()
     t0 = time.time()
     logits = dec.prefill(embeds)
     t1 = time.time()
+    trace_on = False
     timings.update(prompt_tokens=n_prompt, prefill_s=t1 - t0, completion_tokens=0)
     pieces, ids, finish = _Pieces(tok), [], "length"
     timings["_ids_live"] = ids                   # the list grows as tokens are chosen; a stream reads the new part with each piece
@@ -411,7 +423,12 @@ def generate(embeds, r, timings, cancelled=None):
         if text:
             yield text, None
         if step + 1 < limit:
-            logits = dec.decode(nxt)
+            if not trace_on:
+                t_cap = time.time()
+                dec.enable_trace()
+                timings["trace_s"] = time.time() - t_cap
+                trace_on = True
+            logits = dec.decode_static(nxt, traced=True)
     tail = pieces.flush()
     if tail:
         yield tail, None
@@ -602,7 +619,22 @@ def _declared_length(scope):
     return int(raw)
 
 
+UNUSABLE_MESSAGE = "the chip is unusable until the server is restarted (a trace failure could not be recovered from; the reason is in the server log)"
+
+
+def _unusable_reason():
+    """The decoder's own `unusable` reason, or None. The port sets it when a failed trace capture or release leaves the chip in a state it cannot repair; after
+    that it refuses all work, and so does the server. Only a restart (a new process, a reset chip) clears it."""
+    reason = getattr(STATE.get("decoder"), "unusable", None)
+    if reason is not None and not STATE.get("unusable_logged"):
+        STATE["unusable_logged"] = True
+        sys.stderr.write(f"serve: the decoder is unusable and the server refuses requests until it is restarted: {reason}\n")
+    return reason
+
+
 async def _chat_route(scope, receive, send):
+    if _unusable_reason() is not None:
+        return await _reply(send, 503, {"error": {"message": UNUSABLE_MESSAGE}})
     # Admission first. The single slot is taken before any of the body is read, so a request that cannot be served costs no memory, and a request
     # that is still uploading holds the slot. The slot is released on every path that does not hand it to the worker thread.
     if not LOCK.acquire(blocking=False):
@@ -705,6 +737,8 @@ async def _http(scope, receive, send):
     if method == "GET" and path == "/v1/models":
         return await _reply(send, 200, {"object": "list", "data": [{"id": MODEL_ID, "object": "model", "owned_by": "baidu"}]})
     if method == "GET" and path == "/health":
+        if _unusable_reason() is not None:
+            return await _reply(send, 503, {"status": "unusable", "model": MODEL_ID, "detail": UNUSABLE_MESSAGE})
         return await _reply(send, 200, {"status": "ok", "model": MODEL_ID, "context": STATE.get("max_len")})
     if method == "POST" and path == "/v1/chat/completions":
         return await _chat_route(scope, receive, send)
