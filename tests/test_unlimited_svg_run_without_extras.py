@@ -74,6 +74,10 @@ def test_the_skip_check_accepts_the_known_reasons_and_rejects_an_unknown_one():
     assert unknown_skips("\n".join(known)) == []
     odd = "SKIPPED [1] tests/x.py:5: skipped because it is Tuesday"
     assert unknown_skips("\n".join([*known, odd])) == [odd]
+    # Round 6: the platform skip of the memory test has one exact wording; a skip that only mentions the resident peak is not that skip.
+    peak_only = "SKIPPED [1] tests/x.py:7: the resident peak looked odd"
+    assert unknown_skips(peak_only) == [peak_only]
+    assert unknown_skips("SKIPPED [1] tests/x.py:7: resident-peak reset not available here (/proc/self/clear_refs cannot be written: x)") == []
     assert unknown_skips("tests/x.py::test_a SKIPPED (unrelated) in the middle of a line") == []   # only report lines that start with SKIPPED count
 
 

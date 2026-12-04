@@ -1035,3 +1035,22 @@ def test_the_start_up_test_puts_the_original_ttnn_module_back(tmp_path):
     finally:
         mp.undo()
     assert sys.modules.get("ttnn", missing) is before
+
+
+# ---- extreme aspect ratios through the real preprocessing (review of PR 913, round 6) -----------------------------------------------
+
+class PreparingEncoder(StubEncoder):
+    """The stub encoder, but the image goes through the module's real `prepare_image` first, so a failure there reaches the server as it would in service."""
+
+    def embeds(self, image):
+        S._load_module("unlimited_svg_encoder").prepare_image(image)
+        return super().embeds(image)
+
+
+@pytest.mark.parametrize("size", [(5000, 1), (1, 5000)])
+def test_a_one_pixel_wide_or_high_image_is_served_and_not_a_500(server, size):
+    """The size checks accept these (5,000 pixels, longest side 5,000), and `ImageOps.pad` used to raise on them, which was a 500 for a valid request."""
+    S.STATE["encoder"] = PreparingEncoder()
+    s, _, r = chat(ask(url=data_url(png(size=size))))
+    assert s == 200, (s, r)
+    assert server.dec.prefills == 1 and r["choices"][0]["message"]["content"] == server.svg

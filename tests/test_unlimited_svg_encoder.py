@@ -503,3 +503,30 @@ def test_prepare_image_does_not_change_the_image_it_is_given():
         before = (im.mode, im.size, im.tobytes())
         E.prepare_image(im)
         assert (im.mode, im.size, im.tobytes()) == before
+
+
+# ---- extreme aspect ratios (review of PR 913, round 6) ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("size", [(5000, 1), (1, 5000), (12000, 2), (2, 12000), (4097, 1), (1, 4097)])
+def test_a_one_pixel_wide_or_high_image_is_prepared_and_not_refused(size):
+    """`ImageOps.pad` rounds the short edge of the scaled image to a whole number of pixels, and for a ratio above 4,096 to 1 that is zero, which makes the
+    resize raise ValueError (the server turned that into a 500). The size checks of the server let such an image through (5,000 by 1 is 5,000 pixels). The short
+    edge is now at least one pixel and the line sits in the middle of the grey canvas."""
+    w, h = size
+    out = E.prepare_image(Image.new("RGB", size, (255, 0, 0)))
+    assert out.size == (2048, 2048) and out.mode == "RGB"
+    assert out.getpixel((1024, 1024)) == (255, 0, 0)                  # the line, in the middle (the pad rounds the offset 1023.5 to 1024)
+    assert out.getpixel((1024, 1000)) == (127, 127, 127) if w > h else out.getpixel((1000, 1024)) == (127, 127, 127)    # grey on both sides of it
+
+
+def test_the_edge_just_inside_the_zero_case_still_takes_pillows_own_path():
+    """4,095 by 1 scales to a short edge of 0.5001 pixels, which rounds to 1: no clamp is needed and the result must equal `ImageOps.pad`'s."""
+    from PIL import ImageOps
+    im = Image.frombytes("RGB", (4095, 1), (bytes(range(256)) * 49)[:4095 * 3])
+    want = ImageOps.pad(im, (2048, 2048), method=Image.Resampling.BICUBIC, color=E.GREY)
+    assert E.prepare_image(im).tobytes() == want.tobytes()
+
+
+def test_a_one_pixel_high_image_with_alpha_is_prepared():
+    im = Image.new("RGBA", (5000, 1), (0, 0, 255, 255))
+    assert E.prepare_image(im).getpixel((1024, 1024)) == (0, 0, 255)

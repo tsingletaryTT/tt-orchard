@@ -67,9 +67,20 @@ def flatten_alpha(image):
 
 def prepare_image(image):
     """The card's preprocessing: EXIF transpose, alpha flattened onto white, long edge scaled to 2048 and centred on a grey 2048 x 2048 canvas.
-    `image` is an opened PIL image. Returns an RGB PIL image of exactly 2048 x 2048."""
+    `image` is an opened PIL image. Returns an RGB PIL image of exactly 2048 x 2048. An image more than 4,096 times longer than wide (or the reverse)
+    becomes a line one pixel thick, as the server accepts it; the module does not refuse it."""
     from PIL import Image, ImageOps
-    return ImageOps.pad(flatten_alpha(_oriented(image)), (IMAGE_SIZE, IMAGE_SIZE), method=Image.Resampling.BICUBIC, color=GREY)
+    flat = flatten_alpha(_oriented(image))
+    w, h = flat.size
+    short = round(min(w, h) / max(w, h) * IMAGE_SIZE)                        # the scaled short edge, rounded the way `ImageOps.pad` rounds it
+    if short >= 1:
+        return ImageOps.pad(flat, (IMAGE_SIZE, IMAGE_SIZE), method=Image.Resampling.BICUBIC, color=GREY)
+    # A ratio above 4,096 to 1 (5,000 by 1, 12,000 by 2) scales to a short edge that rounds to zero, and `ImageOps.pad` then fails in the resize. The server's
+    # size checks accept such an image, so it is served: the short edge is one pixel, centred on the grey canvas as `ImageOps.pad` would have centred it.
+    new = (IMAGE_SIZE, 1) if w >= h else (1, IMAGE_SIZE)
+    out = Image.new("RGB", (IMAGE_SIZE, IMAGE_SIZE), GREY)
+    out.paste(flat.resize(new, Image.Resampling.BICUBIC), (0, round((IMAGE_SIZE - 1) * 0.5)) if w >= h else (round((IMAGE_SIZE - 1) * 0.5), 0))
+    return out
 
 
 def _oriented(image):
