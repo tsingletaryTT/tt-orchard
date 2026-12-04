@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -42,7 +43,23 @@ needs_pr = pytest.mark.skipif(PY is None, reason=(
     "ORCHARD_QWEN4_PR_PYTHON), so the PR 51678 checkpoints were not built"))
 
 
+def need_free_disk(path):
+    """Skip, naming the reason, when the filesystem of `path` has less free space than the script's own margin (SPACE_MARGIN_GB) plus 1 GB.
+    The script checks the free space in its own process and refuses to write below the margin, so a test that runs it cannot stub the
+    check, and a tiny checkpoint is refused on a host with 40 GB or less free (Copilot, round 4)."""
+    probe = Path(path)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    need = (mk.SPACE_MARGIN_GB + 1) * mk.GB
+    free = shutil.disk_usage(probe).free
+    if free < need:
+        pytest.skip(f"SKIPPED: less than {mk.SPACE_MARGIN_GB + 1} GB of free disk under {probe} ({free / mk.GB:.1f} GB); the script refuses to "
+                    "write a checkpoint into the last 40 GB")
+
+
 def run_cli(*args):
+    if "--out" in args:
+        need_free_disk(Path(args[args.index("--out") + 1]).parent)
     return subprocess.run([PY, str(SCRIPT), *map(str, args)], capture_output=True, text=True)
 
 
@@ -402,6 +419,7 @@ def no_stack(monkeypatch):
     """Stand-ins for everything in `make` that needs torch or transformers (the stack import, the size estimate, the weights, the version
     stamp), so the status and manifest tests run in an interpreter with neither (Copilot, round 3, finding 3)."""
     monkeypatch.setattr(mk, "import_stack", lambda: (None, None))
+    monkeypatch.setattr(mk, "free_bytes", lambda path: 10**13)          # the real free space of the host must not decide these tests
     monkeypatch.setattr(mk, "estimate_bytes", lambda *a, **k: {"weights": 1, "tokenizer": 0, "total": 2, "parameters": 3})
     monkeypatch.setattr(mk, "write_weights", lambda torch, transformers, cfg, seed, out, scale: (out / "model.safetensors").write_bytes(b"stub"))
     monkeypatch.setattr(mk, "stack_versions", lambda: {"torch": "stub", "transformers": "stub"})
@@ -525,3 +543,28 @@ def test_a_refresh_that_succeeds_ends_complete(no_stack, tmp_path, monkeypatch):
     monkeypatch.setattr(mk, "run_reference", lambda *a, **k: {})
     assert mk.reference_only(snap, n_new=8) == 0
     assert _status(snap) == "complete"
+
+
+# ---- review of PR 912, round 4 ---------------------------------------------------------------------------------
+
+def test_the_status_tests_do_not_depend_on_the_free_disk_space_of_the_host(no_stack, monkeypatch, tmp_path):
+    """Copilot, round 4. `make` refuses an estimate that does not fit the free space minus 40 GB, so the stubbed status tests failed with
+    SizeRefused on a host with 40 GB or less free. With 1 GB reported free the stubbed flow must still write its checkpoint and manifest."""
+    import collections
+    usage = collections.namedtuple("usage", "total used free")
+    monkeypatch.setattr(mk.shutil, "disk_usage", lambda path: usage(10**12, 10**12 - 10**9, 10**9))
+    monkeypatch.setattr(mk, "run_reference", lambda *a, **k: {})
+    out = tmp_path / "small-disk"
+    assert mk.make(out, "dense", 3, 4, tokenizer=False, reference=True, weight_scale=1.0, n_new=8) == 0
+    assert json.loads((out / "tiny-qwen4-manifest.json").read_text())["status"] == "complete"
+
+
+def test_the_checkpoint_tests_skip_by_name_when_the_host_has_too_little_free_disk(monkeypatch, tmp_path):
+    """The real script checks the free space in its own process, so the tests that run it cannot stub it. They skip, naming the reason."""
+    import collections
+    usage = collections.namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(10**12, 10**12 - 10**9, 10**9))
+    with pytest.raises(pytest.skip.Exception, match="free disk"):
+        run_cli("--out", tmp_path / "x", "--family", "qwen4")
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(10**12, 0, 10**12))
+    assert callable(need_free_disk) and need_free_disk(tmp_path) is None

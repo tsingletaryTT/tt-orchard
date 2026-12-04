@@ -6436,3 +6436,5 @@ Review of PR 906 (Copilot, three findings, all real). (1) The Hy4-flash first-st
 
 - Review of PR 912, round 3 (Copilot, three findings, all real). `--reference-only` sets the earlier reference aside (`reference.previous`) and marks the manifest `reference_pending` before it validates or runs, and `reference_refused` when the validation refuses; the status tests stub the torch-dependent parts and pass in a pytest-only venv (44 passed, 10 skipped). Six mutations each turned a test red.
 
+- Review of PR 912, round 4 (Copilot, one finding, real). The four status tests read the host's free disk space and failed with `SizeRefused` below 40 GB free (reproduced with 10 GB reported). `free_bytes` is stubbed in the fixture, and the tests that run the real script skip by name below 41 GB free. Two mutations each turned a test red.
+
