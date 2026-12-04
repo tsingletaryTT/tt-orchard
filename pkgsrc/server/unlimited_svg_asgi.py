@@ -44,7 +44,9 @@ The decoder runs from a ttnn trace (PR 911's port, `moe_decode="sparse"`). Each 
 token needs a step) and then `decode_static(token, traced=True)` per token. If the port reports itself unusable (`port.unusable`, set when a failed trace
 capture or release could not be undone) the server answers 503 to every chat request and to /health, and stays that way until it is restarted.
 
-The device opens when the server starts (the ASGI lifespan) and closes when it stops.
+The device opens when the server starts (the ASGI lifespan) and closes when it stops. At shutdown the server waits up to 600 s for a running request (the slot is
+held until the request's worker thread has ended) and closes the device only when it got the slot. If the wait runs out it does not close the device, writes
+"shutdown timeout" to stderr and answers the lifespan with `lifespan.shutdown.failed`; the process then exits with the chip still open.
 """
 import asyncio
 import base64
@@ -380,24 +382,51 @@ def _finite_argmax(logits) -> int:
     return int(x.argmax())
 
 
+def _byte_level_table():
+    """Character to byte for the byte-level BPE alphabet (the GPT-2 table: printable bytes stand for themselves, the others are shifted to 256 and up)."""
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    cs, n = list(bs), 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+_BYTE_OF_CHAR = _byte_level_table()
+
+
 class _Pieces:
-    """Turns token ids into text pieces. A piece is emitted only when its bytes end on a character boundary (no trailing U+FFFD), so the pieces
-    joined equal the decode of all ids. Segments are decoded on their own, so the work per token does not grow with the length of the output."""
+    """Turns token ids into text pieces. The bytes of each token go through an incremental UTF-8 decoder (errors replaced), which keeps only an unfinished
+    trailing sequence (at most 3 bytes) and returns every complete character, a complete U+FFFD for an invalid byte included, at once. The pieces joined equal
+    `bytes.decode("utf-8", "replace")` of all the tokens' bytes, which is what the tokenizer's decode of all the ids gives. The work per token is constant: one
+    decode of one id, and the held bytes are never decoded again. A piece is at most one token's bytes plus the three held ones."""
 
     def __init__(self, tok):
-        self.tok, self.pending = tok, []
+        import codecs
+        self.tok = tok
+        self.dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def _token_bytes(self, token_id: int) -> bytes:
+        text = self.tok.decode([token_id])                   # one id: constant work, and nothing is held back on a whole character
+        if "\ufffd" not in text:
+            return text.encode("utf-8")                       # also right for a special token (decodes to nothing) and for added tokens
+        name = self.tok.id_to_token(token_id)                 # a part of a character, or an invalid byte: the raw byte is the token's own
+        if name is not None and all(ch in _BYTE_OF_CHAR for ch in name):
+            return bytes(_BYTE_OF_CHAR[ch] for ch in name)
+        return text.encode("utf-8")                           # a token that really contains U+FFFD
 
     def add(self, token_id: int) -> str:
-        self.pending.append(token_id)
-        text = self.tok.decode(self.pending)
-        if text.endswith("\ufffd"):
-            return ""
-        self.pending = []
-        return text
+        return self.dec.decode(self._token_bytes(token_id))
+
+    def pending_bytes(self) -> bytes:
+        """The bytes held back because they start a character that is not finished yet (never more than 3)."""
+        return self.dec.getstate()[0]
 
     def flush(self) -> str:
-        text = self.tok.decode(self.pending) if self.pending else ""
-        self.pending = []
+        text = self.dec.decode(b"", final=True)               # a character still unfinished at the end becomes U+FFFD
+        self.dec.reset()
         return text
 
 
@@ -489,12 +518,19 @@ async def _wait_done(done):
 
 
 def _close_when_idle(close, timeout=None):
-    got = LOCK.acquire(timeout=CLOSE_WAIT_S if timeout is None else timeout)
+    """Close the device once no request holds the slot. The slot is held until the request's worker thread has ended (see `_chat_route`), so a successful
+    acquire means no thread is using the decoder. If the wait runs out the device is NOT closed: cancelling a request's task does not stop its thread, and
+    closing the chip under it is worse than leaving it open. Returns True when the device was closed."""
+    wait = CLOSE_WAIT_S if timeout is None else timeout
+    if not LOCK.acquire(timeout=wait):
+        sys.stderr.write(f"serve: shutdown timeout: a request still held the slot after {wait:g} s, so the device was not closed and is still open; "
+                         "the lease and any reset of the chip are the operator's\n")
+        return False
     try:
         close()
+        return True
     finally:
-        if got:
-            LOCK.release()
+        LOCK.release()
 
 
 async def _reply(send, code, obj, headers=(), gone=None):
@@ -832,9 +868,13 @@ async def app(scope, receive, send):
                     return
                 await send({"type": "lifespan.startup.complete"})
             elif msg["type"] == "lifespan.shutdown":
+                closed = True
                 if close:
-                    await asyncio.get_running_loop().run_in_executor(None, _close_when_idle, close)
-                await send({"type": "lifespan.shutdown.complete"})
+                    closed = await asyncio.get_running_loop().run_in_executor(None, _close_when_idle, close)
+                if closed:
+                    await send({"type": "lifespan.shutdown.complete"})
+                else:
+                    await send({"type": "lifespan.shutdown.failed", "message": "shutdown timeout: a request was still running, the device was not closed"})
                 return
     elif scope["type"] == "http":
         await _http(scope, receive, send)

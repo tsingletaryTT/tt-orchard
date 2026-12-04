@@ -1380,3 +1380,181 @@ def test_a_body_at_the_limit_of_small_containers_does_not_run_out_of_memory(serv
     grew_mb = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before) / 1024
     assert s == 400 and "JSON object" in r["error"]["message"]
     assert grew_mb < 1500, grew_mb                                           # measured on the dev box: 515 MB at the default limit
+
+
+# ---- shutdown closes the device only when no request is using it (review of PR 913, round 9) ---------------------------------------------
+
+def test_close_when_idle_closes_once_when_the_slot_is_free_and_not_at_all_when_the_wait_runs_out():
+    closed = []
+    assert S._close_when_idle(lambda: closed.append(1), timeout=1) is True
+    assert closed == [1] and slot_is_free()
+    assert S.LOCK.acquire(blocking=False)                                    # a request holds the slot (its worker thread may be using the decoder)
+    try:
+        t0 = time.time()
+        assert S._close_when_idle(lambda: closed.append(2), timeout=0.3) is False
+        assert 0.25 < time.time() - t0 < 5 and closed == [1], "the device was closed while a request held the slot"
+    finally:
+        S.LOCK.release()
+
+
+def test_a_shutdown_that_times_out_waiting_for_a_running_request_does_not_close_the_device_and_says_so(server, monkeypatch):
+    """The thread of a request keeps using the decoder after its task is cancelled, so closing the device on a failed wait could pull the chip from under it."""
+    monkeypatch.setattr(S, "CLOSE_WAIT_S", 0.5)
+    gate, started, closed = threading.Event(), threading.Event(), []
+
+    class Held(Script):
+        def decode_static(self, token, traced=False):
+            started.set()
+            gate.wait(20)
+            return super().decode_static(token, traced)
+
+    S.STATE["decoder"] = Held(server.dec.ids)
+    monkeypatch.setattr(S, "startup", lambda a: (lambda: closed.append("closed")))
+
+    async def go():
+        inbox, sent = asyncio.Queue(), []
+
+        async def receive():
+            return await inbox.get()
+
+        async def send(msg):
+            sent.append(msg["type"])
+        life = asyncio.ensure_future(S.app({"type": "lifespan"}, receive, send))
+        await inbox.put({"type": "lifespan.startup"})
+        for _ in range(100):
+            if "lifespan.startup.complete" in sent:
+                break
+            await asyncio.sleep(0.02)
+        req = _Call(ask())
+        while not started.is_set():
+            await asyncio.sleep(0.05)
+        await inbox.put({"type": "lifespan.shutdown"})
+        await asyncio.wait_for(life, 15)
+        assert closed == [], "the device was closed while a request thread was still using the decoder"
+        assert "lifespan.shutdown.failed" in sent and "lifespan.shutdown.complete" not in sent
+        gate.set()
+        await req.finish()
+
+    try:
+        run_in_own_loop(go)
+    finally:
+        gate.set()
+
+
+def test_the_shutdown_timeout_is_written_to_stderr(monkeypatch, capsys):
+    monkeypatch.setattr(S, "CLOSE_WAIT_S", 0.2)
+    assert S.LOCK.acquire(blocking=False)
+    try:
+        assert S._close_when_idle(lambda: None) is False
+    finally:
+        S.LOCK.release()
+    err = capsys.readouterr().err
+    assert "shutdown" in err and "still open" in err
+
+
+def test_a_normal_shutdown_closes_the_device_once_and_completes(server, monkeypatch):
+    closed = []
+    monkeypatch.setattr(S, "startup", lambda a: (lambda: closed.append("closed")))
+
+    async def go():
+        inbox, sent = asyncio.Queue(), []
+
+        async def receive():
+            return await inbox.get()
+
+        async def send(msg):
+            sent.append(msg["type"])
+        life = asyncio.ensure_future(S.app({"type": "lifespan"}, receive, send))
+        await inbox.put({"type": "lifespan.startup"})
+        await inbox.put({"type": "lifespan.shutdown"})
+        await asyncio.wait_for(life, 15)
+        return sent
+
+    sent = run_in_own_loop(go)
+    assert closed == ["closed"] and sent == ["lifespan.startup.complete", "lifespan.shutdown.complete"]
+
+
+# ---- UTF-8 bytes held between tokens (review of PR 913, round 9) -------------------------------------------------------------------
+
+class _CountingTok:
+    """Wraps a tokenizer and counts what is handed to `decode`, to show how much work the text pieces cost."""
+
+    def __init__(self, tok):
+        self.tok, self.calls, self.ids_decoded = tok, 0, 0
+
+    def decode(self, ids, *a, **k):
+        self.calls += 1
+        self.ids_decoded += len(ids)
+        return self.tok.decode(ids, *a, **k)
+
+    def __getattr__(self, name):
+        return getattr(self.tok, name)
+
+
+def _pieces_for(tok, ids):
+    p = S._Pieces(tok)
+    out = [p.add(i) for i in ids]
+    out.append(p.flush())
+    return p, out
+
+
+def test_a_long_run_of_invalid_bytes_keeps_at_most_three_bytes_pending_and_costs_linear_work():
+    """Review of PR 913, round 9: a complete U+FFFD also ends in U+FFFD, so the old test took it for an unfinished character and kept every invalid byte in
+    `pending`, decoding the whole run again on every token (quadratic work, and one huge piece at the end)."""
+    tok = _CountingTok(byte_tokenizer())
+    n = 3000
+    invalid = _ids_for_bytes(tok.tok, b"\xff" * n)
+    p = S._Pieces(tok)
+    biggest = 0
+    for i in invalid:
+        piece = p.add(i)
+        biggest = max(biggest, len(piece))
+        assert len(p.pending_bytes()) <= 3
+    tail = p.flush()
+    assert biggest <= 1 and tail == ""                                      # each invalid byte comes out as soon as it arrives
+    assert tok.ids_decoded <= 3 * n and tok.calls <= 3 * n                  # the old code decoded n * (n + 1) / 2 = 4.5 million ids here
+
+
+def _ids_for_bytes(tok, data):
+    """Token ids of a byte-level tokenizer for the given raw bytes: one id per byte."""
+    from tokenizers import pre_tokenizers
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    rev = {}
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))        # the GPT-2 byte-to-character table
+    cs, n = list(bs), 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    for b, c in zip(bs, cs):
+        rev[b] = chr(c)
+    assert set(rev.values()) == set(alphabet)
+    return [tok.token_to_id(rev[b]) for b in data]
+
+
+def test_pieces_equal_the_old_decode_for_valid_and_for_broken_text():
+    tok = byte_tokenizer()
+    for text in ["", "<svg>plain ascii</svg>", "café 中文 \U0001f600 end", "é" * 50]:
+        ids = tok.encode(text).ids
+        _, out = _pieces_for(tok, ids)
+        assert "".join(out) == tok.decode(ids) == text
+    raw = b"ok \xe4\xb8 broken \xff\xfe \xe4\xb8\xad done \xf0\x9f"                       # invalid and incomplete sequences, a valid one, a cut one at the end
+    ids = _ids_for_bytes(tok, raw)
+    _, out = _pieces_for(tok, ids)
+    assert "".join(out) == tok.decode(ids) == raw.decode("utf-8", "replace")
+
+
+def test_a_character_split_across_tokens_comes_out_whole_and_late():
+    tok = byte_tokenizer()
+    ids = _ids_for_bytes(tok, "中".encode())                                           # three bytes, three tokens
+    p = S._Pieces(tok)
+    assert [p.add(i) for i in ids] == ["", "", "中"] and p.pending_bytes() == b""
+
+
+def test_a_piece_is_never_longer_than_one_token_plus_the_three_held_bytes():
+    """The 10-event bound on buffered output assumes this: a piece holds one token's bytes and at most three held ones."""
+    tok = byte_tokenizer()
+    ids = _ids_for_bytes(tok, b"\xe4\xb8" + b"\xff" * 200)
+    p = S._Pieces(tok)
+    assert max(len(p.add(i).encode()) for i in ids) <= 3 * (1 + 3)
