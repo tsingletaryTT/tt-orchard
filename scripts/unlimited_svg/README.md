@@ -1,6 +1,6 @@
 # Unlimited-SVG decoder port (baidu/Unlimited-SVG), 2026-12-03
 
-Status: the host-router path of the port (host router, SDPA decode, bf16 experts, `max_len` 2048) ran on one chip on 2026-12-03 and passed `hw_test.py` for the full model on four captures; the table of result files, the code versions and the options they cover is in `docs/run-logs/2026-12-03-unlimited-svg-chip-run.md`. `router="device"`, `decode_attn="matmul"` and bfp8 experts were not validated on a chip (bfp8 ran and failed the prefill logits threshold). The CPU proofs are in `docs/run-logs/2026-12-03-unlimited-svg-mirror.md`; the packaging plan is `docs/design/2026-12-03-unlimited-svg-packaging-plan.md`.
+Status: the host-router path of the port (host router, SDPA decode, bf16 experts, `max_len` 2048) ran on one chip on 2026-12-03 and passed `hw_test.py` for the full model on four captures; the table of result files, the code versions and the options they cover is in `docs/run-logs/2026-12-03-unlimited-svg-chip-run.md`. `router="device"`, `decode_attn="matmul"` and bfp8 experts were not validated on a chip (bfp8 ran and failed the prefill logits threshold). The CPU proofs are in `docs/run-logs/2026-12-03-unlimited-svg-mirror.md`; the packaging plan is `docs/design/2026-12-03-unlimited-svg-packaging-plan.md`. The static, traced and sparse decode paths (below) were validated by their own `bench_decode.py` runs on a chip (`2026-12-03-unlimited-svg-decode-trace.md`), not by the `hw_test.py` results.
 
 | file | what it does | needs a chip |
 |---|---|---|
