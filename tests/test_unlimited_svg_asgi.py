@@ -1190,3 +1190,193 @@ def test_the_trace_region_is_a_setting_with_bounds():
     for bad in ("0", "63", "4097", "x", "-5"):
         with pytest.raises(ValueError):
             S.settings({"UNLIMITED_SVG_TRACE_REGION_MB": bad})
+
+
+# ---- a client that stops reading holds the slot, and the buffered output is bounded (review of PR 913, round 8) ----------------------
+
+STREAM_BOUND = 8          # the most events the worker may have queued for a client that has stopped reading (S.STREAM_QUEUE_MAX)
+
+
+class _StalledCall(_Call):
+    """A client that takes the response start and `reads` body messages, and then stops reading: its `send` waits for `gate`."""
+
+    def __init__(self, body, reads=1):
+        self.gate, self.reads, self.bodies = asyncio.Event(), reads, 0
+        super().__init__(body)
+
+    async def _send(self, msg):
+        if msg["type"] == "http.response.body":
+            self.bodies += 1
+            if self.bodies > self.reads:
+                await self.gate.wait()
+        self.sent.append(msg)
+
+
+def _long_text(server, n=400):
+    return Script(server.tok.encode("<svg>" + "x" * n + "</svg>").ids)
+
+
+async def _busy_answer():
+    second = _Call(ask())
+    status = await second.finish(timeout=10)
+    return status, second
+
+
+def test_the_buffered_output_of_a_client_that_stops_reading_is_bounded_and_the_decoder_waits(server):
+    """Review of PR 913, round 8: the queue between the decode job and the sender had no limit, so a client that stopped reading let the whole answer pile up
+    in memory (and let the slot go at the end of generation, so the next request ran). With the bound, the decoder is held after a few events."""
+    assert S.STREAM_QUEUE_MAX == STREAM_BOUND
+    long = _long_text(server)
+    S.STATE["decoder"] = long
+
+    async def go():
+        call = _StalledCall(ask(stream=True, max_tokens=400))
+        await asyncio.sleep(1.0)                                              # far longer than 400 steps take when nothing holds them
+        stuck_at = len(long.fed)
+        assert stuck_at <= STREAM_BOUND + 3, stuck_at                         # queue + one in the blocked send + one in the worker's hand + one in progress
+        await asyncio.sleep(0.5)
+        assert len(long.fed) == stuck_at                                      # still held: it does not creep on
+        assert not slot_is_free()
+        call.gate.set()                                                       # the client reads again
+        assert await call.finish() == 200
+        assert len(long.fed) > 300                                            # the decoder then ran to the end
+        assert slot_is_free()
+
+    run_in_own_loop(go)
+
+
+def test_a_second_request_gets_the_busy_answer_while_a_stream_is_stalled_even_after_generation_ended(server):
+    """The whole answer fits in the queue here, so generation ends while the client has read nothing. The slot must stay taken until the stream is drained."""
+    S.STATE["decoder"] = Script(server.tok.encode("<svg/>").ids)             # a handful of events, fewer than the bound
+
+    async def go():
+        call = _StalledCall(ask(stream=True), reads=0)
+        await asyncio.sleep(0.8)
+        assert S.STATE["decoder"].calls[-1] == "decode_static(traced)" and len(S.STATE["decoder"].fed) == 6   # generation is over
+        assert not slot_is_free()
+        status, second = await _busy_answer()
+        assert status == 503 and any(m.get("body") for m in second.sent) and S.STATE["decoder"].prefills == 1
+        call.gate.set()
+        assert await call.finish() == 200
+        assert slot_is_free()
+        again = _Call(ask())
+        assert await again.finish() == 200
+
+    run_in_own_loop(go)
+
+
+def test_the_slot_is_released_only_after_the_worker_job_has_ended_when_the_client_leaves(server):
+    gate = threading.Event()
+    started = threading.Event()
+
+    class Held(Script):
+        def decode_static(self, token, traced=False):
+            started.set()
+            gate.wait(20)                                                     # the worker is inside a decoder call
+            return super().decode_static(token, traced)
+
+    S.STATE["decoder"] = Held(server.tok.encode("<svg>" + "x" * 100 + "</svg>").ids)
+
+    async def go():
+        call = _StalledCall(ask(stream=True, max_tokens=400))
+        while not started.is_set():
+            await asyncio.sleep(0.05)
+        call.inbox.put_nowait({"type": "http.disconnect"})                   # the client leaves; the sender is done, the worker is not
+        await asyncio.sleep(0.6)
+        assert not slot_is_free(), "the slot was released while the worker job was still running"
+        gate.set()
+        done, _ = await asyncio.wait({call.task}, timeout=15)
+        assert call.task in done and slot_is_free()
+        assert await _Call(ask()).finish() == 200
+
+    try:
+        run_in_own_loop(go)
+    finally:
+        gate.set()
+
+
+def test_a_client_that_stalls_and_then_leaves_frees_the_slot_and_stops_the_decoder(server):
+    long = _long_text(server)
+    S.STATE["decoder"] = long
+
+    async def go():
+        call = _StalledCall(ask(stream=True, max_tokens=400))
+        await asyncio.sleep(0.6)
+        held_at = len(long.fed)
+        call.inbox.put_nowait({"type": "http.disconnect"})
+        done, _ = await asyncio.wait({call.task}, timeout=15)
+        assert call.task in done and slot_is_free()
+        assert len(long.fed) <= held_at + 2                                   # the held decoder did not run on for nobody
+        assert await _Call(ask()).finish() == 200
+
+    run_in_own_loop(go)
+
+
+def test_a_client_that_never_reads_is_dropped_after_the_send_timeout(server, monkeypatch):
+    monkeypatch.setattr(S, "SEND_TIMEOUT_S", 0.6)
+    long = _long_text(server)
+    S.STATE["decoder"] = long
+
+    async def go():
+        call = _StalledCall(ask(stream=True, max_tokens=400))
+        done, _ = await asyncio.wait({call.task}, timeout=15)
+        assert call.task in done, "the request waited for ever on a client that does not read"
+        assert slot_is_free() and len(long.fed) <= STREAM_BOUND + 3
+        assert await _Call(ask()).finish() == 200
+
+    run_in_own_loop(go)
+
+
+def test_a_plain_reply_to_a_client_that_does_not_read_holds_the_slot_until_it_is_sent(server):
+    class Stalled(_Call):
+        def __init__(self, body):
+            self.gate = asyncio.Event()
+            super().__init__(body)
+
+        async def _send(self, msg):
+            if msg["type"] == "http.response.body":
+                await self.gate.wait()
+            self.sent.append(msg)
+
+    async def go():
+        call = Stalled(ask())
+        await asyncio.sleep(0.8)
+        assert server.dec.fed and not slot_is_free()                          # generation is over and the reply is waiting to go out
+        status, _ = await _busy_answer()
+        assert status == 503
+        call.gate.set()
+        assert await call.finish() == 200 and slot_is_free()
+
+    run_in_own_loop(go)
+
+
+# ---- a JSON body that nests too deeply is a 400 (review of PR 913, round 8) ----------------------------------------------------------
+
+DEEP = 100_000          # far past the recursion limit, and 100 KB, under the body limit
+
+
+@pytest.mark.parametrize("body", [b"[" * DEEP, b'{"a":' * DEEP, b'{"messages":' + b"[" * DEEP, b'{"stream": true, "x": ' + b"[" * DEEP + b"]" * DEEP + b"}"], ids=["brackets", "objects", "messages-left-open", "stream-true"])
+def test_a_deeply_nested_body_is_a_400_and_not_an_unhandled_error(server, body):
+    assert len(body) < S.max_body_bytes()
+    s, _, r = chat(body)
+    assert s == 400 and "JSON" in r["error"]["message"] and "Traceback" not in json.dumps(r)
+    assert slot_is_free() and server.dec.prefills == 0
+
+
+def test_a_deeply_nested_body_is_refused_for_a_streamed_request_too(server):
+    body = json.dumps({"stream": True, "messages": message(data_url(png()))}).encode()[:-1] + b',"x":' + b"[" * DEEP + b"}"
+    s, _, r = chat(body)
+    assert s == 400 and slot_is_free()
+
+
+def test_a_body_at_the_limit_of_small_containers_does_not_run_out_of_memory(server):
+    """Nothing else the parser can be given under the body limit is as costly as many empty containers (about 25 times the body in objects). Measure it."""
+    import resource
+    limit = S.max_body_bytes()
+    body = b"[" + b"[]," * (limit // 3 - 2) + b"[]]"
+    assert len(body) <= limit
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    s, _, r = chat(body)
+    grew_mb = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before) / 1024
+    assert s == 400 and "JSON object" in r["error"]["message"]
+    assert grew_mb < 1500, grew_mb                                           # measured on the dev box: 515 MB at the default limit

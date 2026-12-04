@@ -25,7 +25,10 @@ The rules, each answered with a 400 and a sentence that says what to change:
 The reply is the generated SVG text in `choices[0].message.content`. `finish_reason` is `stop` when the model ended the text itself and `length`
 when `max_tokens` or the context limit cut it; text cut at the limit is not valid SVG. One request runs at a time: a second one gets 503 with
 Retry-After at once. The work runs in a worker thread, so /health answers while a request generates. A client that leaves ends the request at the
-next token and frees the slot.
+next token and frees the slot. The slot is held until the response has gone out and the worker job has ended: the events of a stream pass through a queue of at
+most 8 (`STREAM_QUEUE_MAX`), the decoder waits when it is full, and a client that stops reading for 120 s (`SEND_TIMEOUT_S`) is dropped. The buffered output of a
+stream is therefore at most 10 events (8 queued, one being sent, one in the worker's hand): about 2.3 KB for typical tokens and about 10 KB if every event
+carried a 128-character token of escaped non-ASCII text.
 
 Settings come from the environment (uvicorn passes no flags):
 
@@ -46,6 +49,7 @@ The device opens when the server starts (the ASGI lifespan) and closes when it s
 import asyncio
 import base64
 import binascii
+import concurrent.futures
 import importlib.util
 import json
 import os
@@ -68,6 +72,9 @@ DATA_URL = re.compile(r"data:([a-z]+/[a-z0-9.+-]+);base64,", re.IGNORECASE)
 MAX_JSON_OVERHEAD = 64 * 1024     # room in the request body for everything except the image
 CLOSE_WAIT_S = 600.0              # shutdown waits this long for a running request before it closes the model anyway
 LOCK = threading.Lock()
+STREAM_QUEUE_MAX = 8              # events the decode job may have queued for the sender; plus one in the sender's hand and one in the job's, at most 10 exist
+SEND_TIMEOUT_S = 120.0            # the longest one send to the client may take before the request is dropped; the request holds the single slot until it is sent
+SEND_POLL_S = 0.1                 # how often a waiting send looks for a client that has left
 BODY_READ_TIMEOUT_S = 120.0       # the longest a client may take to send its whole body; the request holds the single slot while it does
 STATE = {}
 
@@ -238,6 +245,10 @@ def parse_request(body: bytes, limits=None) -> dict:
         obj = json.loads(body)
     except ValueError as exc:
         raise RequestError(f"the body is not JSON: {str(exc)[:100]}") from None
+    except RecursionError:
+        # A body of 100,000 opening brackets is far under the size limit and nests past the interpreter's limit. (A MemoryError is not reachable under the
+        # limit: the costliest body, many empty containers, built about 515 MB from a 21 MiB body when measured, and the single slot means one parse at a time.)
+        raise RequestError("the body is not JSON the server can read: it nests too deeply") from None
     if not isinstance(obj, dict):
         raise RequestError("the body must be a JSON object")
     unknown = sorted(str(k) for k in obj if k not in ALLOWED_FIELDS)
@@ -486,12 +497,13 @@ def _close_when_idle(close, timeout=None):
             LOCK.release()
 
 
-async def _reply(send, code, obj, headers=()):
+async def _reply(send, code, obj, headers=(), gone=None):
+    """Send a JSON reply. `gone` (an Event) ends the wait for a client that has left; either way a client that does not read is dropped after SEND_TIMEOUT_S."""
     body = json.dumps(obj).encode()
-    await send({"type": "http.response.start", "status": code,
-                "headers": [(k.lower().encode(), v.encode()) for k, v in (*headers, ("Content-Type", "application/json"),
-                                                                           ("Content-Length", str(len(body))))]})
-    await send({"type": "http.response.body", "body": body})
+    await _send_watching(send, {"type": "http.response.start", "status": code,
+                                "headers": [(k.lower().encode(), v.encode()) for k, v in (*headers, ("Content-Type", "application/json"),
+                                                                                           ("Content-Length", str(len(body))))]}, gone)
+    await _send_watching(send, {"type": "http.response.body", "body": body}, gone)
 
 
 async def _read_body(receive, limit):
@@ -520,14 +532,11 @@ def _round(timings):
 
 
 def _complete(embeds, r, cid, created, cancelled=None):
-    """Non-streaming: generate everything, release the slot, return the reply object."""
+    """Non-streaming: generate everything and return the reply object. The caller holds the slot until the reply has gone out."""
     timings, pieces, finish = {"encode_s": r.get("encode_s")}, [], "length"
-    try:
-        for piece, fin in generate(embeds, r, timings, cancelled):
-            pieces.append(piece)
-            finish = fin or finish
-    finally:
-        LOCK.release()
+    for piece, fin in generate(embeds, r, timings, cancelled):          # the slot is released by the route, after the reply has been sent
+        pieces.append(piece)
+        finish = fin or finish
     ids_out = timings.pop("_ids", None)
     timings.pop("_ids_live", None)
     n_out = timings.get("completion_tokens", 0)
@@ -539,6 +548,46 @@ def _complete(embeds, r, cid, created, cancelled=None):
     if r["notes"]:
         extra["notes"] = r["notes"]
     return _obj("chat.completion", cid, created, choice, extra)
+
+
+class _Abandoned(Exception):
+    """The client has left, or has stopped reading for too long: the job that feeds the stream must stop."""
+
+
+def _bounded_put(loop, queue, cancelled):
+    """A `put` for the decode thread that waits while the queue is full (the sender is slower than the decoder) and gives up with `_Abandoned` as soon as
+    `cancelled` is set. The wait is in short steps so that a client that left is noticed at once."""
+    def put(item):
+        fut = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
+        while True:
+            try:
+                return fut.result(timeout=SEND_POLL_S)
+            except concurrent.futures.TimeoutError:
+                if cancelled.is_set():
+                    fut.cancel()
+                    raise _Abandoned() from None
+    return put
+
+
+async def _send_watching(send, msg, gone=None):
+    """`await send(msg)` but give up when `gone` (an Event set when the client leaves) is set, with `_Abandoned`, and after SEND_TIMEOUT_S, with
+    asyncio.TimeoutError. A client that has stopped reading would otherwise hold the request, and with it the single slot, for ever; and a send that has
+    not completed keeps the response in memory, so the slot is held until it has."""
+    task = asyncio.ensure_future(send(msg))
+    waited = 0.0
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=SEND_POLL_S)
+            if done:
+                return task.result()
+            waited += SEND_POLL_S
+            if gone is not None and gone.is_set():
+                raise _Abandoned()
+            if waited >= SEND_TIMEOUT_S:
+                raise asyncio.TimeoutError()
+    finally:
+        if not task.done():
+            task.cancel()
 
 
 def _stream_worker(embeds, r, cid, created, put, cancelled):
@@ -569,12 +618,17 @@ def _stream_worker(embeds, r, cid, created, put, cancelled):
             n_prompt, n_out = timings.get("prompt_tokens", int(embeds.shape[0])), timings.get("completion_tokens", 0)
             last += sse(None, {"usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out}})
         put(last + b"data: [DONE]\n\n")
+    except _Abandoned:
+        sys.stderr.write("serve: the client left or stopped reading; the stream was dropped\n")
     except Exception as exc:  # noqa: BLE001  a failure on the chip must reach the log; the stream then ends without [DONE]
         sys.stderr.write(f"serve: generation failed: {type(exc).__name__}: {exc}\n")
     finally:
         gen.close()
-        LOCK.release()
-        put(None)
+        if not cancelled.is_set():              # the end marker; a sender that has gone needs none and a full queue must not hold the job
+            try:
+                put(None)
+            except _Abandoned:
+                pass
 
 
 async def _prepare_in_thread(loop, receive, r):
@@ -636,82 +690,90 @@ async def _chat_route(scope, receive, send):
     if _unusable_reason() is not None:
         return await _reply(send, 503, {"error": {"message": UNUSABLE_MESSAGE}})
     # Admission first. The single slot is taken before any of the body is read, so a request that cannot be served costs no memory, and a request
-    # that is still uploading holds the slot. The slot is released on every path that does not hand it to the worker thread.
+    # that is still uploading holds the slot. The slot is released in one place, the `finally` below, and only when everything the request holds is
+    # finished: the worker job has ended and the response has been sent in full or the client has gone. A client that stops reading therefore holds the slot
+    # (until SEND_TIMEOUT_S), because the upload and the buffered output stay in memory while the send waits.
     if not LOCK.acquire(blocking=False):
         return await _reply(send, 503, {"error": {"message": "the server is busy with another request; retry shortly"}}, [("Retry-After", "5")])
-    loop = asyncio.get_running_loop()
-    handed_over = False
     try:
-        limit = max_body_bytes()
-        too_large = f"request body is larger than {limit} bytes (the image limit plus base64 overhead)"
-        try:
-            declared = _declared_length(scope)
-        except RequestError as exc:
-            return await _reply(send, 400, {"error": {"message": f"bad request: {exc}"}})
-        if declared is not None and declared > limit:
-            return await _reply(send, 413, {"error": {"message": too_large}})
-        try:
-            body, why = await asyncio.wait_for(_read_body(receive, limit), BODY_READ_TIMEOUT_S)
-        except asyncio.TimeoutError:
-            return await _reply(send, 408, {"error": {"message": "the request body did not arrive in time"}})
-        if body is None:
-            if why == "disconnected":
-                return
-            return await _reply(send, 413 if why == "too large" else 400,
-                                {"error": {"message": "request body is empty" if why == "empty" else too_large}})
-        try:
-            r = parse_request(body)
-        except RequestError as exc:
-            return await _reply(send, 400, {"error": {"message": f"bad request: {exc}"}})
-        cid, created = f"chatcmpl-{int(time.time() * 1000)}", int(time.time())
-        embeds, err, left = await _prepare_in_thread(loop, receive, r)
-        if left:                                 # the client left while the image was being prepared: nothing to send, free the slot
-            return
-        if embeds is None:
-            if err:
-                return await _reply(send, 400, {"error": {"message": f"bad request: {err}"}})
-            return await _reply(send, 500, {"error": {"message": "image preparation failed"}})
-        if int(embeds.shape[0]) >= STATE["max_len"]:
-            return await _reply(send, 400, {"error": {"message": f"the prompt is {int(embeds.shape[0])} tokens and the context limit is {STATE['max_len']}"}})
-        handed_over = True                       # from here the worker thread releases the slot in its own finally
+        return await _serve_admitted(scope, receive, send)
+    except asyncio.TimeoutError:
+        sys.stderr.write(f"serve: the client did not read its response within {SEND_TIMEOUT_S:g} s; the request was dropped\n")
     finally:
-        if not handed_over:
-            LOCK.release()
+        LOCK.release()
+
+
+async def _serve_admitted(scope, receive, send):
+    loop = asyncio.get_running_loop()
+    limit = max_body_bytes()
+    too_large = f"request body is larger than {limit} bytes (the image limit plus base64 overhead)"
+    try:
+        declared = _declared_length(scope)
+    except RequestError as exc:
+        return await _reply(send, 400, {"error": {"message": f"bad request: {exc}"}})
+    if declared is not None and declared > limit:
+        return await _reply(send, 413, {"error": {"message": too_large}})
+    try:
+        body, why = await asyncio.wait_for(_read_body(receive, limit), BODY_READ_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        return await _reply(send, 408, {"error": {"message": "the request body did not arrive in time"}})
+    if body is None:
+        if why == "disconnected":
+            return
+        return await _reply(send, 413 if why == "too large" else 400,
+                            {"error": {"message": "request body is empty" if why == "empty" else too_large}})
+    try:
+        r = parse_request(body)
+    except RequestError as exc:
+        return await _reply(send, 400, {"error": {"message": f"bad request: {exc}"}})
+    cid, created = f"chatcmpl-{int(time.time() * 1000)}", int(time.time())
+    embeds, err, left = await _prepare_in_thread(loop, receive, r)
+    if left:                                     # the client left while the image was being prepared: nothing to send
+        return
+    if embeds is None:
+        if err:
+            return await _reply(send, 400, {"error": {"message": f"bad request: {err}"}})
+        return await _reply(send, 500, {"error": {"message": "image preparation failed"}})
+    if int(embeds.shape[0]) >= STATE["max_len"]:
+        return await _reply(send, 400, {"error": {"message": f"the prompt is {int(embeds.shape[0])} tokens and the context limit is {STATE['max_len']}"}})
     if not r["stream"]:
-        cancelled, left_flag = threading.Event(), []
+        cancelled, left_ev, left_flag = threading.Event(), threading.Event(), []
 
         async def watch():                      # an abandoned request must stop generating and free the single slot
             while True:
                 if (await receive())["type"] == "http.disconnect":
                     left_flag.append(True)
+                    left_ev.set()
                     cancelled.set()
                     return
 
-        watcher = asyncio.ensure_future(watch())
-        worker, done = _run_in_thread(loop, _complete, embeds, r, cid, created, cancelled)
+        watcher = asyncio.ensure_future(watch())      # it keeps watching while the reply is sent, so a client that left during the send is noticed
         try:
-            out = await worker
-        except RequestError as exc:
+            worker, done = _run_in_thread(loop, _complete, embeds, r, cid, created, cancelled)
+            try:
+                status, payload = 200, await worker
+            except RequestError as exc:
+                status, payload = 400, {"error": {"message": f"bad request: {exc}"}}
+            except Exception as exc:  # noqa: BLE001
+                sys.stderr.write(f"serve: generation failed: {type(exc).__name__}: {exc}\n")
+                status, payload = 500, {"error": {"message": f"generation failed: {type(exc).__name__}"}}
+            finally:
+                cancelled.set()
+                await _wait_done(done)
             if left_flag:
                 return
-            return await _reply(send, 400, {"error": {"message": f"bad request: {exc}"}})
-        except Exception as exc:  # noqa: BLE001
-            sys.stderr.write(f"serve: generation failed: {type(exc).__name__}: {exc}\n")
-            if left_flag:
+            try:
+                return await _reply(send, status, payload, gone=left_ev)
+            except _Abandoned:
                 return
-            return await _reply(send, 500, {"error": {"message": f"generation failed: {type(exc).__name__}"}})
+            except asyncio.TimeoutError:
+                raise
+            except Exception:  # noqa: BLE001  the connection may already be closed
+                return
         finally:
-            cancelled.set()
             watcher.cancel()
-            await _wait_done(done)
-        if left_flag:
-            return
-        try:
-            return await _reply(send, 200, out)
-        except Exception:  # noqa: BLE001  the connection may already be closed
-            return
-    queue, cancelled = asyncio.Queue(), threading.Event()
-    put = lambda item: loop.call_soon_threadsafe(queue.put_nowait, item)  # noqa: E731
+    queue, cancelled = asyncio.Queue(maxsize=STREAM_QUEUE_MAX), threading.Event()
+    put = _bounded_put(loop, queue, cancelled)
 
     async def watch_disconnect():
         while True:
@@ -722,10 +784,21 @@ async def _chat_route(scope, receive, send):
     watcher = asyncio.ensure_future(watch_disconnect())
     worker, done = _run_in_thread(loop, _stream_worker, embeds, r, cid, created, put, cancelled)
     try:
-        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
-        while (item := await queue.get()) is not None:
-            await send({"type": "http.response.body", "body": item, "more_body": True})
-        await send({"type": "http.response.body", "body": b""})
+        await _send_watching(send, {"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]}, cancelled)
+        while True:
+            try:
+                item = await asyncio.wait_for(queue.get(), SEND_POLL_S)
+            except asyncio.TimeoutError:
+                if cancelled.is_set():           # the client left (or the job gave up) and no end marker is coming
+                    break
+                continue
+            if item is None:
+                break
+            await _send_watching(send, {"type": "http.response.body", "body": item, "more_body": True}, cancelled)
+        if not cancelled.is_set():
+            await _send_watching(send, {"type": "http.response.body", "body": b""}, cancelled)
+    except _Abandoned:
+        pass                                     # the client left while a send was waiting
     finally:
         cancelled.set()
         watcher.cancel()
