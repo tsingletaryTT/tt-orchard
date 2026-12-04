@@ -17,10 +17,10 @@ Rung times were 67, 75 and 66 s wall.
 | decode layer cosine, worst (step 1, layer 11) | 0.9926 | 0.9996 (fp32 mirror: 0.9942) |
 | router expert-set match, prefill, layer 1 to layer 11 | 0.959 falling to 0.652 | 0.976 falling to 0.715 |
 | weight load | 4.7 s | |
-| prefill | 52 s, including a read-back of every layer and the first-run kernel compilation | |
+| prefill, as `hw_test.py` times it | 52 s, including a read-back of every layer, the first-run kernel compilation and a host load average of 50 to 100 | |
 | decode | 0.28 to 0.48 s per step including a read-back of every layer | |
 
-The decode and prefill times are not speeds: the test reads back the hidden state after every layer, and the first prefill compiles kernels.
+The decode and prefill times are not speeds: the test reads back the hidden state after every layer, the first prefill compiles kernels, and the host was busy. A later run on a quiet host without the read backs measured the same prefill at 0.3 s warm and 0.5 s cold (`2026-12-03-unlimited-svg-decode-trace.md`). `prefill_seconds` in the result files is the duration of the parity test, not of a prefill.
 The chip's layer cosines sit a little below the bf16 mirror's, within the noise the mirror shows between its bf16 and fp32 runs. The router match falls with depth for the reason it does on the CPU (near-ties flip and the hidden states drift).
 
 ## Other captures (full model, same settings)

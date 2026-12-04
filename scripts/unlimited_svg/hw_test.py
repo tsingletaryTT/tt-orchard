@@ -135,7 +135,7 @@ def main():
                 ref = R["routes_prefill"][i][0]
                 routes[i] = float((ids.sort(-1).values == ref.sort(-1).values).all(-1).float().mean())
         lg = port.prefill(R["embeds"], tap=tap)
-        res["prefill_seconds"] = time.time() - t0          # includes a host read back per layer
+        res["prefill_seconds"] = time.time() - t0          # the parity test's duration, not a prefill speed: it includes a host read back per layer and, on a first run, kernel compilation (a prefill without them takes about 0.3 s warm; see bench_decode.py --prefill-timing)
         res["router_set_match_prefill"] = routes
         if full:
             res["logits_prefill"] = {**cmp(lg, R["logits_prefill"]), "top1": int(lg.argmax()), "ref_top1": int(R["logits_prefill"].argmax())}
