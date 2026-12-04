@@ -3,6 +3,10 @@
 Status: written 2026-11-10 from the code on `main` and the `transformers` 5.19.0 source. Everything here ran on the CPU. No chip was
 used. Sections 1 and 5 are written to stand alone, so they can also serve as a model card.
 
+Update 2026-12-03: `transformers` PR 51678 merged and added the classes `qwen4` (dense) and `qwen4_moe`. Sections 1 to 7 describe the
+`qwen4_exp` class of 5.19.0 and are unchanged. Section 8 says what the PR's classes changed, which generator options write checkpoints
+for them (`--family qwen4|qwen4_moe` in `make_checkpoint.py`, `--target qwen4_text` in `make_franken.py`), and what was run.
+
 ## 1. What this is
 
 These are test checkpoints. They are shaped after public readings of an unreleased model that this page calls "Qwen4". They are not that
@@ -10,7 +14,8 @@ model, and no Qwen4 weights or `config.json` exist. The parts that are new in th
 sparse-attention indexer) are not trained in any of them. Their text is not readable, and no quality figure can come from them.
 
 They exist so that anyone can try a port of the new layer types, on any hardware, before real weights are published. `transformers`
-5.19.0 already has the class they load into: `Qwen4ExpForCausalLM` (file `models/qwen4_exp/modeling_qwen4_exp.py`).
+5.19.0 already has the class they load into: `Qwen4ExpForCausalLM` (file `models/qwen4_exp/modeling_qwen4_exp.py`). Since 2026-12-03 `main`
+(5.26.0.dev0, in no release) also has `Qwen4ForCausalLM` and `Qwen4MoeForCausalLM`; section 8.
 
 | Kind | What it holds | Size | How it is made |
 |---|---|---|---|
@@ -271,7 +276,7 @@ logits shape (1, 8, 384), next-token id 298
 greedy continuation of 8: [298, 226, 330, 196, 88, 139, 307, 205]
 ```
 
-**Why the example goes through a shim.** `transformers` builds a mixture-of-experts block in every `qwen4_exp` decoder layer. Loading the
+**Why the example goes through a shim (`qwen4_exp` only; the `qwen4` class of section 8 needs none).** `transformers` builds a mixture-of-experts block in every `qwen4_exp` decoder layer. Loading the
 tiny checkpoint directly with `Qwen4ExpForCausalLM.from_pretrained(path)` does not fail. It builds `Qwen4ExpTextSparseMoeBlock` layers,
 reports the checkpoint's dense `gate_proj`, `up_proj` and `down_proj` weights as UNEXPECTED, reports the experts as MISSING, and
 initialises them at random, so the model runs and gives wrong answers. The shim
@@ -294,9 +299,62 @@ A franken is built the same way and loaded through the same function. The comman
 
 Limits of this page:
 
-- It describes the `transformers` 5.19.0 class and two generators. A later `transformers` version may change the class; check section 2
-  against it before relying on it.
+- Sections 1 to 7 describe the `transformers` 5.19.0 class and two generators. Section 8 covers the PR 51678 classes. The equations of
+  section 2 were not re-read line by line against `modeling_qwen4.py` and `modeling_qwen4_moe.py` (issue 904); the tiny checkpoints load
+  and run in them, which does not show that the equations are the same.
 - It says nothing about a real Qwen4 release. The "provisional" values in section 5 are public readings and may all be wrong.
 - It describes what runs on the CPU. Nothing here has shown how any of it behaves on a chip, and nothing here is a serving recipe.
-- It does not cover the vision tower, a multi-token-prediction head, or the mixture-of-experts variant of the tiny model (`--variant moe`,
-  `--variant mixed` in `make_checkpoint.py`).
+- It does not cover the vision tower, a multi-token-prediction head, or the mixture-of-experts variant of the tiny `qwen4_exp` model
+  (`--variant moe`, `--variant mixed` in `make_checkpoint.py`). The tiny `qwen4_moe` model is in section 8.
+
+## 8. The classes transformers PR 51678 shipped (2026-12-03)
+
+`transformers` main (5.26.0.dev0, commit `e5f7ee3`, the merge of PR 51678) has three model families. `qwen4_exp` is the family of sections 1 to
+7. `qwen4` (config `qwen4_text`, class `Qwen4ForCausalLM`) is dense. `qwen4_moe` (`qwen4_moe_text`, `Qwen4MoeForCausalLM`) has experts in every
+layer. No release has them (latest 5.25.1), so a reference run needs `scripts/reference_venv.py` with a git spec; `drop-check` and the stack pin
+check already know the types. Facts below come from the config files and a CPU load of tiny models. No published checkpoint was available.
+
+| | `qwen4_exp` (5.19.0) | `qwen4` (PR) | `qwen4_moe` (PR) |
+|---|---|---|---|
+| Dense layer | needs the shim (a MoE block is built in every layer, `num_experts` 0 is refused) | `Qwen4TextMLP`, `intermediate_size` default 12288 | none; no `intermediate_size` key |
+| Experts | 512 by default | none | 512 by default, 10 active, width 512, one shared expert of width 512, `norm_topk_prob` true |
+| Layer type of the indexed layers | `full_attention` in the config, renamed to `indexed_attention` | the same renaming; a checkpoint may say either | the same |
+| Indexer defaults | all five keys are required | 16 heads, 1 key head, head width 256, budget 2048, ratio 4 | 4 heads, otherwise the same |
+| Per-layer embedding (PLE) and n-gram keys | yes | none | yes: `ple_layer_ids` and `ple_embed_dim` have no default (`ple_embed_dim` falls back to `hidden_size`), `ngram_size` 3, `heads_per_ngram` 8, `ngram_vocab_size_base` 20,000,000, `split_ngram_parts` 512 |
+| `hc_count`, `hc_lowrank` | 4, none (written down) | 4, 320 | 4, 320 |
+| Keys ignored on load | `mtp.*`, `model.visual.*` | `mtp.*` (text class); `mtp.*` and `model.visual.*` (the multimodal class) | the same two |
+
+Rules the PR's config enforces that the old generator did not know about (`validate_architecture`): the indexer budget must divide by the ratio;
+the rotary width (`head_dim * partial_rotary_factor`) must fit the indexer head; PLE is allowed on `linear_attention` layers only, the PLE width
+must divide by `(ngram_size - 1) * heads_per_ngram`, and `eos_token_id` must be set when PLE is on. A `qwen4_moe` config has no
+`mlp_only_layers`, so a layer cannot be dense there.
+
+**On-disk names.** `save_pretrained` of the MoE model writes one tensor per expert (`mlp.experts.N.gate_proj.weight`, `up_proj`, `down_proj`),
+and loading fuses them into `experts.gate_up_proj` and `experts.down_proj`. The PLE embedding is written as `split_ngram_parts` shards
+(`ple.ple_embedding.ngram_embedding.shard_N.weight`), together with the buffers `layer_multipliers`, `ngram_heads_offsets` and
+`ngram_heads_vocab_sizes`. A port reads the disk names. Every other name (`linear_attn.*`, `self_attn.indexer.*`, the hyper-connection blocks,
+`shared_expert.*`, `shared_expert_gate`) matches section 4.
+
+### 8.1 Tiny checkpoints
+
+```
+python3 scripts/tiny_qwen4/make_checkpoint.py --out <dir> --family qwen4     --variant dense [--indexer-budget 8 --long-prompt 160]
+python3 scripts/tiny_qwen4/make_checkpoint.py --out <dir> --family qwen4_moe --variant moe   [--no-ple]
+python3 scripts/tiny_qwen4/reference_run.py <dir> --n-new 8         # shapes, finite logits, cached against uncached decode, indexer check
+```
+
+Run these with the interpreter from `reference_venv.py`. The default (`--family qwen4_exp`) writes what it always did. A `qwen4` tiny
+checkpoint has 4 layers of hidden size 64, no PLE and no seed key; a `qwen4_moe` one has 8 experts, 2 active, expert width 64, and PLE on layer
+index 1. Both are flat configs with the layer type `indexed_attention` and are 1 to 2 MB.
+
+**The indexer is exercised only by a long prompt.** The indexer keeps every block while the visible tokens number fewer than the budget
+plus one block, so a short prompt cannot show it (issue 638). `--indexer-budget 8` (ratio 4) makes the selection start at 12 visible tokens.
+`--long-prompt N` adds a prompt of N ids (N above twice the budget), and the reference is refused unless lifting the budget to cover the whole
+prompt changes that prompt's logits. That check shows that the indexer weights and the selection run. It does not show that the selection is the right one.
+
+### 8.2 Frankenmodel
+
+`make_franken.py --target qwen4_text` writes the same checkpoint with `model_type` `qwen4_text`, no `full_attention_interval` and no
+`ple_layer_ids`. It loads with `Qwen4ForCausalLM.from_pretrained` and no shim, and the identity proof against the Qwen3.5 base holds in float32
+(`tests/test_make_franken.py`, synthetic 4-layer base). A franken therefore needs no dense shim for the dense class, which `qwen4_exp` still does.
+The record of what was run is `docs/run-logs/2026-12-03-qwen4-pr51678-mock.md`.

@@ -81,6 +81,9 @@ fact needs explaining. You do not write a script.
    block in every layer of that model type and refuses `num_experts` 0, so a dense checkpoint cannot load without it. The script
    uses the shim only when at least one layer is dense, and stops with a message if it needs the file and cannot find it. The
    shim is provisional (no Qwen4 weights existed when it was written); see `docs/run-logs/2026-11-02-dense-qwen4-prep.md`.
+   A `model_type` of `qwen4`, `qwen4_text`, `qwen4_moe` or `qwen4_moe_text` does not use the shim: transformers PR 51678 added
+   those classes with their own dense and mixture-of-experts blocks (in `main` as 5.26.0.dev0, in no release yet), and the
+   interpreter must have such a build (`scripts/reference_venv.py` with a git spec). Do not copy `qwen4_dense.py` for them.
 
    Do not edit the script. The gate compares its sha256 with the shipped template and fails the stage if they differ,
    because the evidence it writes is only the template's if the script is. Change only `reference_config.json`. If the

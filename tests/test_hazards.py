@@ -501,3 +501,14 @@ def test_a_division_hazard_the_nearest_bundle_also_has_is_marked_covered():
     odd = cfg(num_attention_heads=6, num_key_value_heads=2)
     (h,) = [h for h in hz.scan_model_hazards(odd, odd).hazards if h.name == "attention_heads_not_divisible_by_dies"]
     assert h.also_on_nearest is True
+
+
+def test_the_dense_qwen4_hazard_text_names_the_native_class_and_no_longer_says_no_upstream_reference():
+    """PR 51678 (2026-12-03) added the native dense class `qwen4` to transformers main. The row said 'no upstream dense reference'."""
+    entry = hz._BY_NAME["dense_qwen4_not_flash_next_shape"]
+    text = " ".join((entry.why, entry.source, entry.stage2_check))
+    assert "no upstream dense reference" not in text
+    assert "qwen4" in text and "5.26.0.dev0" in text and "PR 51678" in text
+    flash = mc.read_model_config(QWEN4)
+    got = {h.name: h for h in hz.scan_model_hazards(dense_q4(), flash, dies=4).hazards}
+    assert "5.26.0.dev0" in got["dense_qwen4_not_flash_next_shape"].why
