@@ -1170,6 +1170,7 @@ when the word error rate against the expected text is at most `--max-wer` (defau
 the answer is a WAV at the expected sample rate (24000), 16-bit, mono, audible, and between 0.02 and 0.4 seconds long for each character of the
 text; `--text` sets the sentence (default: a pangram, which is what the Voxtral card uses), `--voice` (repeatable) tries voices, `--sample-rate` sets the expected rate, `--stream` checks the raw PCM stream, and `--asr-url` sends the speech to a speech-to-text server on this
 machine and compares the words (default limit 0.15). Both tasks also check `/health`, `/v1/models` and that a malformed request gets a 4xx answer.
+`--repeat` (N, 2 to 200) sends the first clip, or the first voice's request, N more times and records each request's seconds and start offset, the median and any stall (over twice the median and 2 s more); a stall is recorded and does not fail, and `--max-seconds` fails the series when a request takes longer than the given seconds.
 The server must be on this machine, the port is required (nothing is assumed), and ports 8000 and 8100 to 8103 are refused. The command opens no
 device and takes no lease; start the bundle with `tt-model serve` under a gozer lease first. `--json` prints every check with its measured values and
 the rule it applied. The note on the two bundles is `docs/run-logs/2026-11-23-voxtral-speech-models.md`; on 2026-11-24 it ran against the published
