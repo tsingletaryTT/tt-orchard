@@ -80,6 +80,63 @@ The early runs were not hands-off. They blocked, and each cause was a bug in tt-
 The later ones needed a person for disk space and for a restart after a power event, and each of those is now a preflight check or a
 block message. The harness has never run end to end with nobody touching the machine.
 
+### Since 2026-11-13
+
+What landed on `main` from 2026-11-13 to 2026-12-02 (pull requests 766 to 897; the dated entries in `docs/project-log.md` and the files in `docs/run-logs/` hold the
+details and numbers). Each item names the record that backs it.
+
+- **A cached decode for generated ports, run on a chip (issues 759 and 805, PRs 806 and 831).** A generated port of a standard decoder (Qwen3 style, Aion with its
+  sliding windows) keeps its keys and values and decodes one row at a time, as the composed Qwen4 plans already did. On a two-chip mesh, with a port regenerated from `main`
+  for Aion-1.0-Instruct-2.3B, the 24 greedy tokens were identical to the whole-sequence port on a 10-token and a 238-token prompt. On the 238-token prompt decode went from 0.77 to
+  6.40 tok/s; the 10-token prompt measured 4.75 and 3.15 tok/s (one run per cell, and the first cached step compiled inside the timed window) (`docs/run-logs/2026-11-24-aion-cached-decode-chip-run.md`).
+  The first cached run hung 32 minutes in the loader on a memory-mapped checkpoint tensor (issue 813); generated loaders now copy each tensor out of the map (PR 874). The published
+  Aion package is the whole-sequence port, so its card numbers do not describe the cached one.
+- **Aion-1.0-Instruct-2.3B was packaged and published (PR 814, 2026-11-23, with the operator's yes).** It is on the Hub as `episod/aion-1.0-instruct-2.3b-blackhole`. Teacher-forced top-1
+  agreement with the CPU reference was 0.9857 (757 of 768 positions, 6 prompts); warm decode median 11.34 tok/s over 15 runs, whole-sequence port; passkey found at 343, 2,303 and
+  7,583 prompt tokens. One bar missed by the letter (the water formula came back as `H₂O`, 4 of 5 questions by substring); the operator waived it and the card says so. The port replicates
+  every weight on every chip, so stages 3 and 4 show that a four-chip mesh opens and gives the same answers, and the stage records and the card now say that and nothing more (issue 793;
+  `docs/run-logs/2026-11-22-aion-can.md`). A person uploaded the package; `SHA256SUMS` went up last and a second fresh download verified 10 of 10.
+- **`tt-orchard tier-plan` (issue 739, PRs 817, 829, 830, 857, 875).** It reads a mixture-of-experts model's `config.json` and weight index only and prints, for 1, 2 and 4 chips and each
+  weight-format mix, whether the model fits replicated, with the experts split over the chips, tensor-parallel (a layout the plan assumes, taken from a published bundle's description), or with the
+  experts in host memory. A host-experts row gives the experts per layer that stay on the chips, the host memory needed and the share of picks that land on a resident expert. The share is an
+  estimate from OLMoE-1B-7B unless `--skew-file` supplies a measured one: for Qwen3-Coder-Next (512 experts, top 10) the busiest quarter of the experts took 81 percent of the picks on project
+  documents and 75 percent on Python code, over 16,384 tokens each (`docs/run-logs/2026-11-25-expert-skew-qwen3-coder-next.md`). A row that misses only through the reserve and key-value allowance
+  names `--reserve-gib` and `--kv-gib`. `tencent/Hy4-flash` is a known family (its sparse-attention layers count as multi-latent attention and its experts at their working width, 148.6B expert
+  parameters). Section 4.0 describes the command. Not built: the host expert path inside a port, and any speed measurement of it.
+- **Host memory in the estimate and a first-start check (issues 844 and 843, PRs 869 and 870).** The residency estimate counts the Engram tables of Hy4-flash as host memory, as the published bundle does.
+  `tt-orchard first-start PACKAGE_DIR` reads a package's card and manifest and prints disk (download, caches, margin), host RAM, pinned memory, download time and ready timeout before a download
+  begins. Observed on the first start of Hy4-flash: a 107 min 43 s download (440 GB) and 24 min 41 s to ready. Its card states no first-start time and its manifest sets a ready timeout of 21,600 s, so `first-start` reports the declared timeout and the figures the card gives (it checks the declared requirements, not the observed durations).
+- **Speech models (PRs 818, 827, 834, 835, 842).** The preflight knows Voxtral Mini 3B and Voxtral 4B TTS as speech models, `tt-orchard speech-check` checks a running speech server (it ran against both
+  bundles on chips), and `bringup --speech-clips DIR` is a speech route that serves the published bundle and never packages or uploads weights. Sections 4.0 and 4.2 describe them; the route itself
+  has not run on a chip.
+- **Reading profiles and the host stack.** `tt-orchard profile-read REPORT_DIR` asks the report viewer's server a fixed list of questions and writes a bounded `profile-read.json`, with no board and no
+  lease (issues 551 and 113, PR 863). `tt-orchard updates` also reports the host stack: SFPI, the kernel driver, tt-flash, tt-smi, the firmware bundle and the reference venv's packages (issue 809, PR 810); it was
+  called current while the host SFPI sat below the version the host tt-metal tree pins. The reference venv moved to `transformers==5.24.0` (PR 816; bf16 CPU references were identical on four models).
+- **Hazards and fidelity limits from the Lottolabs and Inkling-2-Mini cards (PRs 824 to 826, 833, 854, 873).** the runtime table in `orchard/hazards.py` (`RUNTIME_HAZARD_TABLE`, printed by `python3 -m orchard.hazards` with its runtime option) lists runtime hazards that no config predicts (a trace replay that
+  overwrites a late-allocated tensor, a rare decode hang, a host read during trace capture, a tensor cache keyed by name and shape), each marked as a card claim this repository has not reproduced
+  (`docs/runtime-hazards.md`). The decode floor counts looped layers, KL and top-1 limits sit beside the perplexity bar, and two served probes cover concurrency and isolation.
+- **A bare-metal coder is placed on its leased chips, and its prompt is laid out for the cache (issues 887 and 888, PRs 894 and 895).** The server gets `TT_LAB_DEVICES` from the lease and is checked after the start
+  against the kernel's record of which chips it holds. Step prompts put what changes last, so a prefix cache can reuse the rest: on a recorded stage 2, 95.2 percent of prompt tokens were cached inside a prepare step.
+  `orchard.rolefit` rebuilds whole prompts from the rows of a log and leaves out turns whose prompt is incomplete (`docs/run-logs/2026-12-01-prompt-prefix.md`).
+- **Hardening.** The command runner refuses a recursive search of a tree that starts outside the run directory and the read-only places the run names: the checkout, the model caches, the tt-model install and tensor-cache roots, each input directory, and any directory in `ORCHARD_AGENT_READ_ROOTS` (section 5.7) (issue 864, PR 866); a shell command that changes a port file counts as a write for the watchdog (issue 867, PR 868);
+  `rolefit` reads only regular log files and says what it did not check, for example that no failure turn was replayed (issues 855 to 859, PR 881); the tt-lang consistency check has a runtime-tree row (issue 95,
+  PR 897). The hardening ratchet and the twelve-item checklist (`docs/pr-hardening-checklist.md`) apply to every pull request.
+- **Test tiers and a diff selector (PR 872).** `python3 -m pytest $(python3 scripts/tests_for_diff.py)` runs the tests a change can reach plus the repository-wide guards; the full suite still runs once on
+  the integration state before a merge (`docs/test-tiers.md`).
+- **Qwen4 in transformers (2026-12-03).** transformers merged "Add qwen4" (huggingface/transformers PR 51678). The classes are in `main` (5.26.0.dev0) and in no release (the latest release is 5.25.1). The config
+  comments mark the checkpoint as not public, so the facts so far are code defaults and no published `config.json` exists (issue 904). Pull request 905, open when this was written, teaches `drop-check` and the stack
+  pins the `qwen4_moe` types; on `main` today `drop-check` knows `qwen4` and `qwen4_text` (as types a reference interpreter with transformers 5.19.0 lacks) and the pins know only `qwen4_exp`. The earlier statement that no dense reference exists upstream, and the 5.19.0 minimum for
+  `qwen4_exp`, describe the state before 2026-12-03: `qwen4_exp` still needs 5.19.0 or later, and a reference run of native `qwen4` needs a transformers build from `main`.
+- **Which coder.** The setup script and the config templates still default to `raahemnabeel/qwen3-coder-next`. Issue 889 records the operator's coder choice as Hy4-flash (2026-11-30); no config template
+  names it. The role-fit run of 2026-12-01 used the Qwen3.8-27B bundle `moconnor/qwen3.8-27b-qb2-regen`, which was loaded at the time, at the operator's request: format 50 of 50, nine failure turns replayed five times
+  each with no repeat. That run was not repeated after a review found some failure turns had been replayed without their prompt, so its failure figures stand for the turns of complete logs only (issue 889 proposes the comparison with Hy4-flash).
+- **The community coder bundle and the printed tool calls (issues 889 to 891 and 901 to 903).** Printed tool calls from that bundle were first blamed on the model. The cause was in the engine: prefill wrote the key-value cache
+  with a rounding fault (a truncating pack to bfp4) and the tokenizer path split a history into spans that broke byte-pair merges. Both were fixed upstream in the bundle, per the issues. Four checks that would have
+  caught this are open issues and have no code yet: format-token probability (901), token boundaries of a served chat rendering (902), prefill against decode consistency at long context (903), and what a third-party bundle's
+  prebuilt binary can show (891). The bundle changes upstream, so run `tt-model pull <package>` to update an installed bundle. `tt-orchard updates` tracks only the packages in `coder_packages` of `config/updates.toml`, or Coder-Next and its fallback when none is set, so the regen bundle (`moconnor/qwen3.8-27b-qb2-regen`) is not tracked by default: add it there and run `tt-orchard updates --refresh` before relying on the report.
+- **Open and not built.** `vllm-tt-plugin` PR 360 (merged 2026-11-26, per issue 878) added a structured decisions API, `POST /v1/systemone`; supporting it for the models orchard has brought up is issue 878 and has not started. Hot experts on the chips (issue 739,
+  PR 898) and measured-miss repair rounds (issue 865, PR 871) were open pull requests.
+
 ### Since 2026-11-10
 
 What landed on `main` from 2026-11-10 to 2026-11-13 (pull requests 689 to 765; the project log entries of those days hold the details and numbers).
@@ -255,12 +312,19 @@ scripts/setup.sh --yes        # does every step without asking
 Options: `--coder {coder-next,coder-next-v1,27b}` (default `coder-next`), `--yes`, `--check`, `--start-ollama` (starts
 `ollama serve` in the background when it is down), `--runs-root`, `--venv-dir` and `--gozer-dir`.
 
-What it covers: Python 3.12 or newer; tt-gozer 0.3.2 or newer with `acquire --owner-pid` and `reset`
+What it covers, in the order it prints the steps: Python 3.12 or newer; tt-gozer 0.3.2 or newer with `acquire --owner-pid` and `reset`
 (cloned and installed from [tt-gozer](https://github.com/tsingletaryTT/tt-gozer) when absent; stale leases and busy
-chips are reported as warnings and left alone); `tt-model`; docker; the `hf` CLI; ollama and its CPU-tier
-model; 1 GB hugepages; a reference Python environment with CPU torch for stage 1; the coder's tt-model
-package; and the config files `config/tiers.toml` and `config/bringup.toml`, written from the
-`config/*.qb2-*.toml` templates. On other hardware it prints a warning and writes no config.
+chips are reported as warnings and left alone); a read-only report of the firmware, kernel driver and SFPI versions (`hardware`); `tt-model`; docker; the `hf` CLI; ollama and its CPU-tier
+model; 1 GB hugepages; a reference Python environment with CPU torch and `transformers==5.24.0` for stage 1; the coder's tt-model
+package; the config files `config/tiers.toml` and `config/bringup.toml`, written from the
+`config/*.qb2-*.toml` templates; and a link that puts `tt-orchard` on `PATH` (it warns and leaves a link that points at another checkout). On other hardware it prints a warning and writes no config.
+On the development machine, `scripts/setup.sh --check` on 2026-12-03 reported python, hardware, tt-model 0.1.0, docker, hf, hugepages and the coder package as ok, gozer 0.5.0 as a warning (all four chips in use by other leases),
+ollama as a warning (the server was down), and the reference venv and the config as not yet done.
+
+**The coder bundle changes upstream.** The published coder packages are updated by their authors, and a bundle that was current when you installed it can be behind. `tt-model pull <package>`
+downloads a bundle and installs it into its own venv (`tt-model pull --help`); `tt-orchard updates` (the section "Keeping tt-orchard's tools current" below) compares the installed revision with the newest commit on the Hub and prints the upgrade command as text.
+After a pull, serve the package once by hand under a gozer lease and check that it answers, as in section 3.3, before a run depends on it. The printed-tool-call investigation of the community regen coder bundle (issues 889 to 891 and 901 to 903)
+is an example of what changes inside a bundle: the fix was in the bundle's engine.
 
 ### Why Coder-Next is the default on a QuietBox 2
 
@@ -299,7 +363,8 @@ tt-orchard is early. It has brought up eight models through the harness's weight
 two p300c boards (four Blackhole chips). Seven are Qwen3.8-27B-family models and one is a Qwen3-Coder-30B-A3B fine-tune. Four more, which need new
 code, were brought up by hand with the harness's tools. Since 2026-11-03 the supervisor's full-port path has run: a rehearsal model with random
 weights and Olmo-Hybrid-7B went through stages 0 to 6 and 8 with an outside helper writing the stage 2 repair rounds. The coder alone has not yet
-written a passing port. The table under [How the tool got here](#how-the-tool-got-here) lists the models in the order of what each one taught.
+written a passing port. With `--thin-port` the generator writes the whole port, and Aion-1.0-Instruct-2.3B (run 3 on `main`, 2026-11-22) passed
+stages 0 to 6 and 8 that way; it was published on 2026-11-23 (see [Since 2026-11-13](#since-2026-11-13)). The table under [How the tool got here](#how-the-tool-got-here) lists the models in the order of what each one taught.
 Nothing has been run on any other machine.
 
 What is shown, and by what:
@@ -326,7 +391,7 @@ What is shown, and by what:
   a reset does not always clear (issue 26), a board that dropped off the bus (issue 25) and an agent that loops when the harness drafts nothing (issue 68).
 - **The container path (a v5.1 package as the nearest model) has not yet shown a swapped model served.** The one real run used `raahemnabeel/qwen3-coder-30b-a3b`, whose generator downloads its own hard-coded repository, so the test measured the base model. The 4-chip container tests of the Qwen3.8-27B runs did not fetch anything (their isolated Hugging Face directory stayed empty), so those results stand. The harness now runs a test container with the Hub switched off and fails a test that fetched a model (issue 60 stays open).
 
-The suite has about 29,700 passing tests: 29,722 passed, 91 skipped, 1 expected failure and 1 failure in the full parallel run of 2026-11-13 on the head of PR 765 (`python3 -m pytest tests -n 3`, 1,502 s); the failure is a load-dependent test (issue 679) that passes alone. The run of 2026-11-09 on the head of PR 675 passed 28,129 tests with 74 skipped. The run of 2026-11-08 on the head of PR 633 passed 27,022 tests with 123 skipped and 4 expected failures; the skipped and expected-failure counts differ between the two runs and the difference was not investigated.
+The suite has about 32,000 tests in 758 files (`docs/test-tiers.md`: 31,910 tests in 753 files in the full run of 2026-11-23, 19 minutes with `pytest -n 6`). The most recent run recorded in a pull request is a selected run that covers part of the suite: on 2026-12-03 `python3 -m pytest $(python3 scripts/tests_for_diff.py)` on the branch of PR 905 passed 27,897 tests with 70 skipped (53 minutes, serial); the full suite had not run on that integration state. Earlier full runs: 2026-11-13 on the head of PR 765 passed 29,722 tests (91 skipped, 1 expected failure and 1 failure, a load-dependent test, issue 679, that passes alone); 2026-11-09 on the head of PR 675 passed 28,129; 2026-11-08 on the head of PR 633 passed 27,022. The skipped and expected-failure counts differ between those runs and the difference was not investigated.
 
 ### Stages
 
@@ -424,9 +489,11 @@ against 0.47 for a runtime that applied a causal mask).
 
 ### Tests
 
-The suite has about 29,700 passing tests: 29,722 passed, 91 skipped, 1 expected failure and 1 failure in the full parallel run of 2026-11-13 on the head of PR 765
-(`python3 -m pytest tests -n 3`, 1,502 s on a busy host); the failure is a load-dependent test (issue 679) that passes alone. The run of 2026-11-09 on the head of PR 675 passed 28,129 tests with 74 skipped. The run of 2026-11-08 on the head of PR 633 passed 27,022 tests with 123 skipped and 4 expected
-failures; the skipped and expected-failure counts differ between the runs and the difference was not investigated. It needs no hardware and
+The suite has about 32,000 tests in 758 files (31,910 tests in 753 files in the full run of 2026-11-23, 19 minutes with `pytest -n 6`; `docs/test-tiers.md`).
+A selected run on 2026-12-03 (`python3 -m pytest $(python3 scripts/tests_for_diff.py)`, the tests a diff can reach plus the repository-wide guards) passed 27,897 tests
+with 70 skipped (on the branch of PR 905, which was open; the figure is from that PR's description). Earlier full runs: 29,722 passed on 2026-11-13 (the head of PR 765, with one load-dependent failure, issue 679, that passes alone), 28,129 on 2026-11-09 and
+27,022 on 2026-11-08. The skipped and expected-failure counts differ between those runs and the difference was not investigated. The loop while developing is the selected run; the full suite
+runs once on the integration state before a merge. It needs no hardware and
 no network. Some skipped tests are opt-in, for example: one replays local agent transcripts (`ORCHARD_REPLAY=1`), one asks the real Hugging Face hub and GitHub
 (`ORCHARD_LIVE_RESEARCH=1`), and the browser tests of the web page run only where the `playwright` package and Chrome are present (issue 31).
 
@@ -457,7 +524,7 @@ Everything below was checked on the development machine only. Items marked
 | Software | What it is for |
 |---|---|
 | Linux | The only operating system used |
-| Python 3.12 or newer, pytest and hypothesis | Runs tt-orchard and its tests. tt-orchard has no runtime pip dependencies; pytest and hypothesis are for the tests only (`pip install pytest hypothesis`; the `dev` extra in `pyproject.toml` lists the same two). `tests/test_lm_eval_code_tasks.py` also needs PyYAML (`pip install pyyaml`) |
+| Python 3.12 or newer, pytest and hypothesis | Runs tt-orchard and its tests. tt-orchard has no runtime pip dependencies; pytest and hypothesis are for the tests only (`pip install pytest hypothesis`). `tests/test_lm_eval_code_tasks.py` also needs PyYAML (`pip install pyyaml`) |
 | [tt-gozer](https://github.com/tsingletaryTT/tt-gozer) with the `reset` command (version 0.3.2 or newer) | Chip leases. The supervisor holds every board under a gozer lease |
 | `tt-model` ([tt-model-manager](https://github.com/tenstorrent/tt-model-manager)) | Serves the models the agents use and the models under test |
 | `tt-smi`, the Tenstorrent kernel driver and firmware | Device access. The supervisor reads `tt-smi -s` once at the start of a run to record firmware versions |
@@ -523,12 +590,13 @@ To set up by hand:
 ```bash
 git clone https://github.com/tsingletaryTT/tt-orchard.git tt-orchard
 cd tt-orchard
-python3 -m pip install pytest hypothesis    # the test tools (the `dev` extra in pyproject.toml lists the same two)
+python3 -m pip install pytest hypothesis pytest-xdist    # the test tools (`pyproject.toml` declares no extras)
 python3 -m pytest -q
 ```
 
-Expect every test to pass except 3 skipped (opt-in tests; see Tests above). The suite took about 15 minutes on the development
-machine (measured). The tests use fake hardware,
+Expect every test to pass except the skipped ones (opt-in tests; see Tests above). The whole suite takes about 19 minutes with
+`python3 -m pytest -q -n 6` (the `-n` option comes from `pytest-xdist`; the 2026-11-23 measurement in `docs/test-tiers.md`) and much longer in one process
+(a selected run took 53 minutes serially on 2026-12-03). For a quick check of a change, run `python3 -m pytest $(python3 scripts/tests_for_diff.py)`. The tests use fake hardware,
 fake model servers and fake gozer state. They touch no device and no network. If a test fails
 here, stop and find out why before going further.
 
@@ -1105,7 +1173,10 @@ machine and compares the words (default limit 0.15). Both tasks also check `/hea
 `--repeat` (N, 2 to 200) sends the first clip, or the first voice's request, N more times and records each request's seconds and start offset, the median and any stall (over twice the median and 2 s more); a stall is recorded and does not fail, and `--max-seconds` fails the series when a request takes longer than the given seconds.
 The server must be on this machine, the port is required (nothing is assumed), and ports 8000 and 8100 to 8103 are refused. The command opens no
 device and takes no lease; start the bundle with `tt-model serve` under a gozer lease first. `--json` prints every check with its measured values and
-the rule it applied. The note on the two bundles is `docs/run-logs/2026-11-23-voxtral-speech-models.md`; the command ran against both Voxtral bundles on chips on 2026-11-24 (`docs/run-logs/2026-11-24-voxtral-chip-run.md`).
+the rule it applied. The note on the two bundles is `docs/run-logs/2026-11-23-voxtral-speech-models.md`; on 2026-11-24 it ran against the published
+Voxtral Mini 3B and Voxtral 4B TTS bundles on two boards (`docs/run-logs/2026-11-24-voxtral-chip-run.md`: the Mini transcribed the card's two clips and a 3.4-minute clip
+with word error 0.00 in 0.76, 0.82 and 20.4 s; the TTS bundle answered in 1.65 to 1.75 s with first audio after 0.5 to 0.6 s). Only the Mini's English route was checked;
+the other seven languages and audio through the chat route were not run. Behaviour under simultaneous requests is in `docs/run-logs/2026-11-25-voxtral-load-run.md`.
 
 #### The speech route: `tt-orchard bringup MODEL --speech-clips DIR`
 
@@ -1117,7 +1188,8 @@ reference in the reference interpreter (the upstream model's transcripts of your
 stage 2 serves the bundle with `tt-model serve` on one board under a lease, runs the `speech-check` checks, saves every answer and stops the bundle, and stage 8
 builds the operator bundle. Stages 3 to 7 are skipped. The gate recomputes every number from the saved clips, audio and transcripts. The run never copies or
 republishes the model's weights, and its results and RISKS.md carry the bundle's licence as the card states it. The design is
-`docs/superpowers/specs/2026-11-23-speech-route-design.md`; no chip has run it yet.
+`docs/superpowers/specs/2026-11-23-speech-route-design.md`. The `speech-check` command has run on chips (above); no log records the supervisor's speech route
+running on a chip, so treat the route as tested with fakes only.
 
 ### 4.1 Before you start
 
@@ -2173,7 +2245,7 @@ part `unknown`.
   a plain class name, or more than 64, is an unchecked finding and never `ok`), looked up the way the stage 1 reference loader does (the top
   level, then `transformers.models.<model_type>.modeling_<model_type>`). Versions are compared in PEP 440 order (dev, a, b, rc, the release,
   post); a form the check does not know is reported as not compared. A checkpoint whose config names `model_type` `qwen4_exp` (or the flat `qwen4_exp_text`) needs
-  `transformers` 5.19.0 or later for `Qwen4ExpForCausalLM`.
+  `transformers` 5.19.0 or later for `Qwen4ExpForCausalLM`. Transformers 5.26.0.dev0 (the `main` branch, 2026-12-03) has native `qwen4` and `qwen4_moe` classes (PR 51678); no release has them yet. Pull request 905 (open when this was written) adds minimums for the four native Qwen4 types at 5.26.0.dev0.
 
 The interpreter is asked with a fixed script that imports `transformers` only. The probe does not load files an agent can write: it sets
 `PYTHONNOUSERSITE=1`, starts in an empty temporary directory, and drops relative, current-directory and run-directory `PYTHONPATH` entries. It
@@ -3218,6 +3290,10 @@ Each of these happened on the development machine. Details are in the
 | [`docs/runbooks/hardware-validation.md`](docs/runbooks/hardware-validation.md) | Runbook for the hardware checks, the park check, the first run and stage 4 |
 | [`docs/runbooks/driver-build-report.md`](docs/runbooks/driver-build-report.md), [`docs/runbooks/driver-review-findings.md`](docs/runbooks/driver-review-findings.md) | How the hardware-check driver was built and what its safety review found |
 | [`docs/README.md`](docs/README.md), [`docs/proofs.md`](docs/proofs.md) | The documentation index, and each claim in this README with its evidence and what has not been shown |
+| [`docs/test-tiers.md`](docs/test-tiers.md) | The test markers, the guards and the diff selector (`scripts/tests_for_diff.py`) |
+| [`docs/pr-hardening-checklist.md`](docs/pr-hardening-checklist.md), [`docs/safe-reading.md`](docs/safe-reading.md) | The twelve items every pull request answers, and the guards for reading files that other programs wrote |
+| [`docs/runtime-hazards.md`](docs/runtime-hazards.md), [`docs/bundle-capabilities.md`](docs/bundle-capabilities.md), [`docs/text-runtime.md`](docs/text-runtime.md) | Runtime hazards reported by published cards, the bundle capabilities file stage 0 reads, and the text-model runtime route |
+| [`docs/runbooks/qwen4-drop-day.md`](docs/runbooks/qwen4-drop-day.md) | The release-day runbook for a new Qwen release |
 | [`docs/run-logs/2026-10-hemmingway-1.md`](docs/run-logs/2026-10-hemmingway-1.md) | The log of the first real run |
 | [`docs/analysis/qwen3-5-122b-analysis.md`](docs/analysis/qwen3-5-122b-analysis.md) | Analysis: Using Qwen3.5-122B-A10B with tt-orchard |
 | [`docs/analysis/qwen3-5-122b-comparison.html`](docs/analysis/qwen3-5-122b-comparison.html) | Visual comparison: 27B vs 122B model requirements |

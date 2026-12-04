@@ -72,6 +72,10 @@ KNOWN_MINIMUMS = {
     # The flat text checkpoints this repository's tiny-checkpoint script writes name the same class and carry no transformers_version.
     "qwen4_exp_text": ("5.19.0", "operator, 2026-11-02: the flat text form of qwen4_exp names Qwen4ExpForCausalLM"),
 }
+# transformers PR 51678 (merged 2026-12-03) added `qwen4` and `qwen4_moe`. The latest release then was 5.25.1 and main reported 5.26.0.dev0,
+# so the minimum is that development version: a build from main passes, 5.25.1 and older do not. Change it to the release number once one carries the classes.
+for _t in ("qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text"):
+    KNOWN_MINIMUMS[_t] = ("5.26.0.dev0", "transformers PR 51678 merged 2026-12-03; main was 5.26.0.dev0, latest release 5.25.1")
 
 # Hazard names (stable: the ledger and the bundle quote them).
 H_TT_METAL = "tt_metal_checkout_stale"
