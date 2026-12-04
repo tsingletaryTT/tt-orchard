@@ -1,0 +1,3 @@
+target = "0.9.215"
+summary = "drop-check and stack pins know transformers' own Qwen4 types (qwen4, qwen4_moe): a MoE config gets the MoE reason and is not asked for intermediate_size, and a transformers build older than 5.26.0.dev0 is below the minimum for them (issue 904)."
+kind = "feature"
