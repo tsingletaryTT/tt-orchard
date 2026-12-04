@@ -42,7 +42,8 @@ import time
 import traceback
 from pathlib import Path
 
-import torch
+# torch, ttnn, PIL, tokenizers and safetensors are imported inside the recorded run, never here: an ImportError at the top would end the script before
+# the older --out is moved aside and before a result is written (see results.py).
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import interrupts  # noqa: E402
@@ -63,6 +64,7 @@ def moe_path(name, moe_decode):
 
 
 def cos(a, b):
+    import torch
     return float(torch.nn.functional.cosine_similarity(a.double().flatten(), b.double().flatten(), dim=0))
 
 
@@ -159,6 +161,7 @@ def main():
     dev, interrupt_code = None, 0
     restore_sigterm = interrupts.terminate_as_interrupt()      # SIGTERM becomes an interrupt, so the result is written
     try:
+        import torch
         import ttnn
         import ttnn_port as P
         R = torch.load(a.cap, weights_only=False)           # trusted capture made on this machine
