@@ -1,0 +1,3 @@
+target = "0.9.217"
+summary = "The generator writes the stacked expert tensors of the released Qwen4-35B-A3B checkpoint in the expert-parallel form. Before this change it refused them."
+kind = "feature"

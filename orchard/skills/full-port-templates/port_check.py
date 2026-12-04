@@ -163,6 +163,9 @@ SCAN_DEPTH = 16                  # levels of containers and attributes the weigh
 SCAN_TOP = 8                     # host tensors listed in the failure message, largest first
 SCAN_DEVICE_NAMES = 20_000       # device tensor names kept to pair with a host tensor
 PATH_KEY_MAX = 80                # characters of one dict key or attribute name in a path
+LOOKUP_MAX = 4096                # entries of `host_lookup_tables` in the config: the checkpoint's host lookup tables (issue 917)
+LOOKUP_NAME_MAX = 300            # characters of one table name in that list
+LOOKUP_DIMS_MAX = 8              # dimensions of one table's shape in that list
 HOST_MESSAGE_MAX = 1500          # characters of the load-gate failure message
 HOST_SHARE_MAX = 0.5             # more than this share of the weight elements on the host fails the run
 CONFIG_MAX = 1 << 20             # the snapshot's config.json is a few kilobytes
@@ -876,16 +879,22 @@ def extend_path(path: str, step: str) -> str:
     return path + step
 
 
-def scan_weights(*roots, labels=None) -> dict:
+def scan_weights(*roots, labels=None, lookup=None) -> dict:
     """Walk what the port holds (dicts, lists, tuples, sets and object attributes, no modules, classes or functions) and total the weight
     elements by where they live. Each object is visited once (a visited-id set, so a cycle ends) and at most SCAN_DEPTH levels deep. One work
     budget, SCAN_NODES, is shared by everything the walk looks at: every entry of every container counts, kept or skipped, so a long list of
     `None` cannot hide a tensor behind it. `truncated` says a cap stopped the walk. The walk is lazy: a container's children are read one at a
     time and a path is built only for an object that is kept, so the memory held is bounded by the depth, not by the width (issue 593).
     Properties are never called. Besides the totals it keeps the SCAN_TOP largest host tensors with their paths from the roots (`labels` names
-    the roots, default root0, root1; names and shapes only, never values) and, for each, the device tensor that has the same leaf name, if any."""
+    the roots, default root0, root1; names and shapes only, never values) and, for each, the device tensor that has the same leaf name, if any.
+
+    `lookup` is the supervisor's list of the checkpoint's host lookup tables, {tensor name: shape} (issue 917). A HOST tensor whose dict key is one of those names
+    and whose shape equals the listed one is a table of rows the port reads by index. It is not counted in `host_elements`, and it is totalled in `lookup_elements`
+    and `lookup_tensors` instead. A name alone is not enough: a weight matrix under a table's name has another shape and counts as host."""
     labels = list(labels or []) + [f"root{i}" for i in range(len(roots))][len(labels or []):]
     seen, host, dev, n_host, n_dev, visited, work, cut = set(), 0, 0, 0, 0, 0, 0, False
+    tables = {step_name(n): tuple(shape) for n, shape in (lookup or {}).items()}          # keyed as a dict key looks in a path (cut and scrubbed the same way)
+    lookup_elements, n_lookup = 0, 0
     top, tick, device_by_leaf = [], 0, {}              # top: a min-heap of (elements, -arrival, entry), at most SCAN_TOP long
     # A frame is (iterator of (step, child), path of the container, depth of its children). The roots are the children of a virtual frame.
     frames = [(iter([("", r, labels[i]) for i, r in enumerate(roots)]), "", 0)]
@@ -908,7 +917,9 @@ def scan_weights(*roots, labels=None) -> dict:
         kind = weight_kind(x)
         if kind is not None:
             where, numel, shape, name = kind
-            if where == "host":
+            if where == "host" and tables.get(step) == tuple(shape):
+                lookup_elements, n_lookup = lookup_elements + numel, n_lookup + 1          # a listed host lookup table: read by row, never multiplied
+            elif where == "host":
                 host, n_host, tick = host + numel, n_host + 1, tick + 1
                 entry = {"path": path, "shape": list(shape), "elements": numel, "kind": name if name != "ttnn" else "ttnn-host",
                          "_leaf": step_leaf(step) if depth else path}
@@ -930,7 +941,7 @@ def scan_weights(*roots, labels=None) -> dict:
     for e in rows:
         e["device"] = device_by_leaf.get(e.pop("_leaf"))
     return {"host_elements": host, "device_elements": dev, "host_tensors": n_host, "device_tensors": n_dev, "visited": visited,
-            "truncated": cut, "top_host": rows}
+            "truncated": cut, "top_host": rows, "lookup_elements": lookup_elements, "lookup_tensors": n_lookup}
 
 
 def child_iter(x):
@@ -995,7 +1006,7 @@ def worker(read_fd: int, write_fd: int) -> int:
                 model = mod.load(req["model_dir"], device)
                 reply({"ok": True, OPS_KEY: take_counts(), TRACES_KEY: take_traces()})
             elif op == "scan":           # untimed, right after `load`: where the port's weights live
-                reply({"ok": True, "weights": scan_weights(model, vars(mod), labels=["model", "port_module"])})
+                reply({"ok": True, "weights": scan_weights(model, vars(mod), labels=["model", "port_module"], lookup=host_lookup_from_config({"host_lookup_tables": req.get("lookup")}))})
             elif op == "prefill":
                 COUNTS.clear()
                 TRACE_REPLAYS.clear()
@@ -1247,7 +1258,7 @@ class DeviceOps:
         host, dev = scan.get("host_elements"), scan.get("device_elements")
         if type(host) is not int or type(dev) is not int or host < 0 or dev < 0:
             return
-        self.weights = {k: scan.get(k) for k in ("host_elements", "device_elements", "host_tensors", "device_tensors", "visited", "truncated")}
+        self.weights = {k: scan.get(k) for k in ("host_elements", "device_elements", "host_tensors", "device_tensors", "visited", "truncated", "lookup_elements", "lookup_tensors")}
         if scan.get("truncated") is True and not (host + dev and host / (host + dev) > HOST_SHARE_MAX):
             # A cap stopped the walk, so the totals are incomplete and a low host share proves nothing (review of PR 582).
             raise PortFailed(f"{DEVICE_OPS_FAILURE}: after load() the scan of what the port holds was cut short (walk truncated) after "
@@ -1396,9 +1407,14 @@ def read_ids(rel: str, key: str) -> list[int]:
 
 
 def free_run_text(model_dir: str, ids: list[int]) -> str:
-    """The text of the free-run ids, decoded with the model's own tokenizer.json."""
+    """The text of the free-run ids, decoded with the model's own tokenizer.json. A checkpoint that ships a tiktoken file (Qwen4-35B-A3B) keeps the
+    JSON in `tokenizer-compat/`, so that directory is the second place to look. When neither exists the check stops as a setup failure, because no edit to the port can supply the file."""
     from tokenizers import Tokenizer
-    return Tokenizer.from_file(str(Path(model_dir) / "tokenizer.json")).decode(ids, skip_special_tokens=True)
+    places = [Path(model_dir) / "tokenizer.json", Path(model_dir) / "tokenizer-compat" / "tokenizer.json"]
+    for place in places:
+        if place.is_file():
+            return Tokenizer.from_file(str(place)).decode(ids, skip_special_tokens=True)
+    raise PortFailed("no tokenizer.json to decode the free run: looked for " + " and ".join(str(p) for p in places), kind="setup")
 
 
 def port_sources() -> list[dict]:
@@ -1788,8 +1804,29 @@ def sampled_fidelity(w, prompt: list, cap: int, sampled: dict) -> dict:
             "source": {"path": SAMPLED, "sha256": sampled["sha256"], "length": sampled["length"]}}
 
 
+def host_lookup_from_config(config: dict) -> dict:
+    """The config's `host_lookup_tables` as {name: shape}: the supervisor's list of the checkpoint's host lookup tables (issue 917), {} when the key is absent. The
+    supervisor writes it, so a malformed one is a setup failure that no edit to the port can fix."""
+    raw = config.get("host_lookup_tables") if isinstance(config, dict) else None
+    if raw is None:
+        return {}
+    def bad(why):
+        return PortFailed(f"port_check_config.json host_lookup_tables {why}", kind="setup")
+    if not isinstance(raw, dict) or len(raw) > LOOKUP_MAX:
+        raise bad(f"must be an object of at most {LOOKUP_MAX} table names")
+    out = {}
+    for name, shape in raw.items():
+        if not isinstance(name, str) or not name or len(name) > LOOKUP_NAME_MAX:
+            raise bad(f"names must be non-empty strings of at most {LOOKUP_NAME_MAX} characters")
+        if not isinstance(shape, list) or not 1 <= len(shape) <= LOOKUP_DIMS_MAX or any(type(d) is not int or d < 1 for d in shape):
+            raise bad(f"gives {name[:60]!r} a shape that is not a list of 1 to {LOOKUP_DIMS_MAX} whole numbers from 1 up")
+        out[name] = list(shape)
+    return out
+
+
 def main() -> int:
     config = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    lookup = host_lookup_from_config(config)
     model_dir = config["model_snapshot"]
     chips = [c for c in os.environ.get("TT_VISIBLE_DEVICES", "").split(",") if c]
     if not chips:
@@ -1821,7 +1858,7 @@ def main() -> int:
         device_ops.add_traces(w.last.get(TRACES_KEY))
         load_s = max(time.monotonic() - t0, MIN_LOAD_S)     # full precision; a rounded value could be 0.0, which the gate refuses
         print(f"loaded in {load_s}s", flush=True)
-        w.ask(op="scan")                 # untimed: where the weights the port holds live
+        w.ask(op="scan", lookup=lookup or None)                 # untimed: where the weights the port holds live (the supervisor's host lookup tables are left out of the host share)
         device_ops.check_weights(w.last.get("weights"))
         # Teacher forced: at position i the port's argmax is taken, then the reference id i is fed in, never the port's own.
         chip = [w.ask(op="prefill", ids=prompt, target=ref[0])]

@@ -1119,8 +1119,10 @@ register_block_family(BlockFamily(
 #   not used  ttnn.sparse_matmul: it ran at the tiny widths and every program config failed at the Flash widths (`num_cores_with_work (10) must be equal to
 #             in0_mcast_receiver_num_cores (12)`), so the block does not use it until a follow-up tunes the config.
 # The experts' weights are separate tensors in the checkpoint (`experts.<e>.gate_proj.weight`, `up_proj`, `down_proj`, as the tiny checkpoints and the real
-# Flash-Next index have them), each uploaded as a linear weight. A checkpoint that stores the experts fused (`experts.gate_up_proj`) is refused. The FP8 variant of the
-# real checkpoint adds scale tensors; that variant is not covered.
+# Flash-Next index have them), each uploaded as a linear weight. The released Qwen4-35B-A3B checkpoint stores them stacked (issue 917): `experts.gate_up_proj`
+# [E, 2 * inter, hidden], gate first, and `experts.down_proj` [E, hidden, inter], one pair per layer. That form is written only in the expert-parallel form (the sharded
+# loader reads each stacked tensor once and cuts it into slots); a checkpoint that mixes the two layouts is refused. The FP8 variant of the real checkpoint adds scale
+# tensors; that variant is not covered.
 # Size: each layer's experts hold 3 x hidden x expert width weights per expert in bf16 on the device; all layers together have to fit the per-chip budget below
 # (the weights are replicated on every chip of the mesh). The real 512-expert model does not (probe 14: 241.6 GB in bf16, 128.3 GB in bfp8, 67.9 GB in bfp4), so its
 # blocks stay stubs with a reason that names the budget and issue 723 (experts across chips).
@@ -1191,25 +1193,48 @@ def _moe_analysis(site: Site):
         return None, "the router, shared expert or shared expert gate tensors are missing or have the wrong shape"
     if any(f"{path}.{n}.bias" in site.by_pattern for n in ("gate", "shared_expert.gate_proj", "shared_expert.up_proj", "shared_expert.down_proj", "shared_expert_gate")):
         return None, "the block writes no bias"
-    rx = re.compile(r"(\d+)".join(re.escape(part) for part in path.split("{i}")) + r"\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
+    pre = r"(\d+)".join(re.escape(part) for part in path.split("{i}"))
+    rx = re.compile(pre + r"\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
+    rx_stacked = re.compile(pre + r"\.experts\.(gate_up_proj|down_proj)$")
     layers: dict = {}
+    stacked: dict = {}
     for name in site.names:
         m = rx.match(name)
         if m:
             *layer_ids, e, proj = m.groups()
             layers.setdefault(tuple(layer_ids), set()).add((int(e), proj))
-    rx_gate = re.compile(r"(\d+)".join(re.escape(part) for part in path.split("{i}")) + r"\.gate\.weight$")
+        m = rx_stacked.match(name)
+        if m:
+            *layer_ids, which = m.groups()
+            stacked.setdefault(tuple(layer_ids), set()).add(which)
+    rx_gate = re.compile(pre + r"\.gate\.weight$")
     routed_layers = {tuple(m.groups()) for m in map(rx_gate.match, site.names) if m}          # every layer that has this block's router
-    if not layers or set(layers) != routed_layers or any(held != {(e, n) for e in range(experts) for n in _MOE_PROJ} for held in layers.values()):
-        return None, (f"the checkpoint does not hold per-expert tensors {path}.experts.<e>.gate_proj|up_proj|down_proj.weight for all {experts} experts in every layer "
-                      "(a fused experts tensor is not supported)")
-    if any(shape(f"experts.{{i}}.{n}.weight") != s for n, s in (("gate_proj", (inter, hidden)), ("up_proj", (inter, hidden)), ("down_proj", (hidden, inter)))):
-        return None, "the expert tensors have the wrong shapes for the construction's widths"
-    nbytes = len(layers) * experts * 3 * hidden * inter * 2
-    parallel = nbytes > MOE_EXPERT_BYTES_MAX          # too big for one chip: every chip holds a share of each layer's experts (issue 723); `load` checks the mesh
+    if layers and stacked:
+        return None, (f"the checkpoint stores the experts of {path} in both layouts (per-expert tensors in some layers or for some experts, stacked experts.gate_up_proj and "
+                      "experts.down_proj in others); a fused experts tensor is supported only when every layer has the stacked form")
+    if stacked:
+        # The released Qwen4 form (issue 917): two stacked tensors per layer, [E, 2 * inter, hidden] (gate first, then up) and [E, hidden, inter].
+        if set(stacked) != routed_layers or any(held != {"gate_up_proj", "down_proj"} for held in stacked.values()):
+            return None, (f"the checkpoint does not hold the stacked tensors {path}.experts.gate_up_proj and {path}.experts.down_proj in every layer that has a router "
+                          "(a fused experts tensor is supported only in that form)")
+        if shape("experts.gate_up_proj") != (experts, 2 * inter, hidden) or shape("experts.down_proj") != (experts, hidden, inter):
+            return None, (f"the stacked expert tensors have the wrong shape: {path}.experts.gate_up_proj must be [{experts}, {2 * inter}, {hidden}] and "
+                          f"{path}.experts.down_proj must be [{experts}, {hidden}, {inter}] for the construction's widths")
+        nbytes = len(stacked) * experts * 3 * hidden * inter * 2
+        parallel = True          # only the sharded loader cuts a stacked tensor into slots
+        expert_placements = {f"{path}.experts.gate_up_proj": "expert_shard", f"{path}.experts.down_proj": "expert_shard"}
+    else:
+        if not layers or set(layers) != routed_layers or any(held != {(e, n) for e in range(experts) for n in _MOE_PROJ} for held in layers.values()):
+            return None, (f"the checkpoint does not hold per-expert tensors {path}.experts.<e>.gate_proj|up_proj|down_proj.weight for all {experts} experts in every layer, "
+                          f"or the stacked tensors {path}.experts.gate_up_proj and down_proj in every layer (any other fused experts tensor is not supported)")
+        if any(shape(f"experts.{{i}}.{n}.weight") != s for n, s in (("gate_proj", (inter, hidden)), ("up_proj", (inter, hidden)), ("down_proj", (hidden, inter)))):
+            return None, "the expert tensors have the wrong shapes for the construction's widths"
+        nbytes = len(layers) * experts * 3 * hidden * inter * 2
+        parallel = nbytes > MOE_EXPERT_BYTES_MAX          # too big for one chip: every chip holds a share of each layer's experts (issue 723); `load` checks the mesh
+        expert_placements = {f"{path}.experts.{{i}}.{n}.weight": "expert_shard" if parallel else "linear_weight" for n in _MOE_PROJ}
     placements = {f"{path}.gate.weight": "linear_weight", f"{path}.shared_expert_gate.weight": "linear_weight"}
     placements.update({f"{path}.shared_expert.{n}.weight": "linear_weight" for n in _MOE_PROJ})
-    placements.update({f"{path}.experts.{{i}}.{n}.weight": "expert_shard" if parallel else "linear_weight" for n in _MOE_PROJ})
+    placements.update(expert_placements)
     return {"experts": experts, "top_k": top_k, "norm_topk": norm, "hidden": hidden, "inter": inter, "shared": shared,
             "dense": experts <= MOE_DENSE_MAX_EXPERTS and not parallel, "parallel": parallel, "placements": placements}, None
 
@@ -1292,6 +1317,7 @@ def _moe_experts_gathered(model, prefix, x, chosen, scores, experts):
 
 
 _EXPERT_NAME = re.compile(r"(.*)\\.experts\\.(\\d+)\\.(gate_proj|up_proj|down_proj)\\.weight$")
+_STACKED_NAME = re.compile(r"(.*)\\.experts\\.(gate_up_proj|down_proj)$")          # the released Qwen4 form (issue 917): one stacked tensor per layer and kind
 MOE_BYTES_PER_CHIP = __BUDGET__          # the routed experts of the whole checkpoint, in the format below, may take this much on one chip
 MOE_EXPERT_DTYPE = "__DTYPE__"
 _BYTES_PER_ELEMENT = {"bf16": 2.0, "bfp8": 1.0625, "bfp4": 0.5625}          # bfp: one shared exponent byte per 16 values
@@ -1316,12 +1342,17 @@ def _moe_upload_parallel(model, tensors):
     cannot hold the experts (MOE_BYTES_PER_CHIP each) or one the expert count does not divide."""
     # MARK
     chips = model["n_devices"]
-    groups = {}
+    groups, stacked_groups = {}, {}
     for name in tensors:
         if PLACEMENT.get(_pattern(name)) == "expert_shard":
             m = _EXPERT_NAME.match(name)
-            groups.setdefault(m.group(1), {})[(int(m.group(2)), m.group(3))] = name
-    total = _BYTES_PER_ELEMENT[MOE_EXPERT_DTYPE] * sum(tensors.numel(n) for held in groups.values() for n in held.values())
+            if m:
+                groups.setdefault(m.group(1), {})[(int(m.group(2)), m.group(3))] = name
+            else:
+                m = _STACKED_NAME.match(name)
+                stacked_groups.setdefault(m.group(1), {})[m.group(2)] = name
+    total = _BYTES_PER_ELEMENT[MOE_EXPERT_DTYPE] * (sum(tensors.numel(n) for held in groups.values() for n in held.values())
+                                                      + sum(tensors.numel(n) for held in stacked_groups.values() for n in held.values()))
     if total / chips > MOE_BYTES_PER_CHIP:
         raise ValueError(f"the routed experts hold {total / 2 ** 30:.1f} GiB in {MOE_EXPERT_DTYPE} and one chip may hold {MOE_BYTES_PER_CHIP / 2 ** 30:.1f} GiB of them, so this "
                          f"checkpoint needs at least {-(-int(total) // MOE_BYTES_PER_CHIP)} chips; the device has {chips}")
@@ -1339,6 +1370,23 @@ def _moe_upload_parallel(model, tensors):
                 raise ValueError(f"{prefix}: expert {j} has gate_proj {list(gate.shape[2:])} and up_proj {list(up.shape[2:])}; the two must match to be stored side by side")
             model["dev"][f"{prefix}.experts.slot{j}.gate_up.weight"] = _upload_shard(model, torch.cat([gate, up], dim=-1), ttnn.TILE_LAYOUT, MOE_EXPERT_DTYPE)
             model["dev"][f"{prefix}.experts.slot{j}.down_proj.weight"] = _upload_shard(model, stacked("down_proj"), ttnn.TILE_LAYOUT, MOE_EXPERT_DTYPE)
+    for prefix, names in stacked_groups.items():
+        # Each stacked tensor is read once per layer (1 GiB for gate_up_proj at the Qwen4-35B-A3B widths) and cut into the slots here, never once per expert.
+        gu, down = tensors[names["gate_up_proj"]], tensors[names["down_proj"]]          # [E, 2 * inter, hidden] (gate first, then up) and [E, hidden, inter]
+        experts, two_inter, hidden = gu.shape
+        inter = two_inter // 2
+        if two_inter != 2 * inter or tuple(down.shape) != (experts, hidden, inter):
+            raise ValueError(f"{prefix}: gate_up_proj {list(gu.shape)} and down_proj {list(down.shape)} are not [E, 2 * inter, hidden] and [E, hidden, inter]")
+        if experts % chips:
+            raise ValueError(f"{experts} experts do not split evenly over {chips} chips")
+        per = experts // chips
+        for j in range(per):
+            ids = [c * per + j for c in range(chips)]          # slot j of chip c is expert c * per + j
+            gate = torch.stack([gu[e, :inter].to(torch.bfloat16).t().contiguous() for e in ids]).reshape(chips, 1, hidden, inter)          # [in, out], as the per-expert path
+            up = torch.stack([gu[e, inter:].to(torch.bfloat16).t().contiguous() for e in ids]).reshape(chips, 1, hidden, inter)
+            model["dev"][f"{prefix}.experts.slot{j}.gate_up.weight"] = _upload_shard(model, torch.cat([gate, up], dim=-1), ttnn.TILE_LAYOUT, MOE_EXPERT_DTYPE)
+            model["dev"][f"{prefix}.experts.slot{j}.down_proj.weight"] = _upload_shard(
+                model, torch.stack([down[e].to(torch.bfloat16).t().contiguous() for e in ids]).reshape(chips, 1, inter, hidden), ttnn.TILE_LAYOUT, MOE_EXPERT_DTYPE)
 
 
 def _moe_lofi(model):
