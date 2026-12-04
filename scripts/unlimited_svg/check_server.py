@@ -8,7 +8,9 @@ weights, with `cpu_decoder.CpuDecoder` (the torch mirror) in place of the chip. 
 DIR holds `model-*.safetensors`, `tokenizer.json` and `config.json` of the pinned revision. The request is sent as a data URL. The generated token ids
 are compared with the Hugging Face capture's ids (`ids` in the capture, greedy, bf16, CPU). Both sides are bf16 but the op order differs, so a near-tie can
 flip a token; the result reports the length of the common prefix and the first difference, and it does not claim an exact match beyond that.
-Exit code 0 when the server answered 200 with a complete reply whose first 8 tokens match the capture (the same bar as the chip test's 8 decode steps), 1 otherwise.
+Exit code 0 when `build_result` finds evidence: status 200, a capture and a reply of at least 8 ids (the chip test's 8 decode steps), the first 8 ids equal,
+non-empty text, token counts that agree with the ids returned, and the expected prompt length. A reply that stopped at `--max-tokens` (`finish_reason`
+"length") can still pass, because the check compares a prefix. It exits 1 otherwise, and `why` in the output says each reason.
 """
 import argparse
 import base64
@@ -58,6 +60,53 @@ class ServerThread:
         self.thread.join(timeout=timeout)
 
 
+MIN_TOKENS = 8                      # the chip test's 8 decode steps; a reply or a capture shorter than this proves nothing
+PROMPT_TOKENS = 1060                # prompt rows for any image: the encoder's image rows plus 3 (E.N_IMAGE_ROWS + 3, asserted in tests/test_unlimited_svg_encoder.py)
+
+
+def build_result(status, reply, ref, min_tokens: int = MIN_TOKENS, prompt_tokens: int = PROMPT_TOKENS) -> dict:
+    """The check's result and verdict from the server's answer, with no I/O so a test can feed it any reply. `res["pass"]` is true only when there is
+    evidence: the reference holds at least `min_tokens` ids, the reply returned at least that many, the first `min_tokens` match the reference, the text
+    is not empty, the reported token counts agree with the ids returned, and the prompt had the length expected for the check image. `res["why"]` lists
+    every reason it did not pass. A reply that does not have the expected shape (no choice, no ids, no usage) fails with a reason; it does not raise."""
+    why = []
+    try:
+        choice = reply["choices"][0]
+        ids = choice["token_ids"]
+        text = choice["message"]["content"]
+        finish = choice["finish_reason"]
+        usage = reply["usage"]
+        got_prompt, got_completion = usage["prompt_tokens"], usage["completion_tokens"]
+        if not isinstance(ids, list) or not isinstance(text, str):
+            raise TypeError("token_ids must be a list and content a string")
+    except (KeyError, IndexError, TypeError) as exc:
+        return {"status": status, "pass": False, "why": [f"the reply does not have the expected shape: {type(exc).__name__}: {str(exc)[:100]}"]}
+    ref = list(ref)
+    compared = min(len(ids), len(ref))
+    n = 0
+    while n < compared and ids[n] == ref[n]:
+        n += 1
+    if status != 200:
+        why.append(f"status is {status}, expected 200")
+    if len(ref) < min_tokens:
+        why.append(f"the capture holds {len(ref)} ids, fewer than the {min_tokens} the check needs")
+    if len(ids) < min_tokens:
+        why.append(f"the reply returned {len(ids)} ids, fewer than {min_tokens}")
+    if n < min_tokens:
+        why.append(f"only {n} leading ids match the capture, fewer than {min_tokens}")
+    if not text.strip():
+        why.append("the reply text is empty")
+    if got_completion != len(ids):
+        why.append(f"usage.completion_tokens is {got_completion} but {len(ids)} ids came back")
+    if got_prompt != prompt_tokens:
+        why.append(f"prompt_tokens is {got_prompt}, expected {prompt_tokens}")
+    if finish not in ("stop", "length"):
+        why.append(f"finish_reason is {finish!r}")
+    return {"status": status, "finish_reason": finish, "completion_tokens": len(ids), "prompt_tokens": got_prompt, "common_prefix_with_capture": n,
+            "compared": compared, "first_difference": None if n == compared else {"index": n, "got": ids[n], "capture": ref[n]}, "timings": reply.get("timings"),
+            "text_head": text[:200], "pass": not why, "why": why}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", required=True)
@@ -99,15 +148,8 @@ def main(argv=None) -> int:
     finally:
         st.stop()
     wall = time.time() - t
-    ids = reply["choices"][0]["token_ids"]
-    ref = cap["ids"]
-    n = 0
-    while n < min(len(ids), len(ref)) and ids[n] == ref[n]:
-        n += 1
-    res = {"status": status, "finish_reason": reply["choices"][0]["finish_reason"], "completion_tokens": len(ids), "prompt_tokens": reply["usage"]["prompt_tokens"],
-           "common_prefix_with_capture": n, "compared": min(len(ids), len(ref)), "first_difference": None if n == min(len(ids), len(ref)) else {"index": n, "got": ids[n], "capture": ref[n]},
-           "timings": reply.get("timings"), "wall_s": round(wall, 1), "load_s": round(load_s, 1), "text_head": reply["choices"][0]["message"]["content"][:200]}
-    res["pass"] = status == 200 and n >= min(8, len(ref)) and reply["usage"]["prompt_tokens"] == 1060
+    res = build_result(status, reply, cap["ids"])
+    res.update({"wall_s": round(wall, 1), "load_s": round(load_s, 1)})
     if a.out:
         Path(a.out).write_text(json.dumps(res) + "\n", encoding="utf-8")
     print(json.dumps(res))

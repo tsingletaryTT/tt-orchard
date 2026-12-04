@@ -97,3 +97,75 @@ def test_the_cpu_decoder_refuses_a_traced_step_without_a_capture_and_a_prefill_d
     assert not dec.trace_live                                # the prefill released it, as the port's does
     with pytest.raises(ValueError, match="enable_trace"):
         dec.decode_static(1, traced=True)
+
+
+# ---- the verdict (review of PR 913, round 10): an empty or short capture or reply used to pass --------------------------------------------
+
+REF = list(range(100, 140))
+
+
+def reply_for(ids, text="<svg/>", finish="stop", prompt=1060, completion=None):
+    return {"choices": [{"token_ids": list(ids), "message": {"content": text}, "finish_reason": finish}],
+            "usage": {"prompt_tokens": prompt, "completion_tokens": len(ids) if completion is None else completion}}
+
+
+def test_a_full_matching_reply_passes():
+    res = C.build_result(200, reply_for(REF[:32]), REF)
+    assert res["pass"] is True and res["why"] == [] and res["compared"] == 32 and res["common_prefix_with_capture"] == 32
+
+
+def test_a_reply_cut_at_max_tokens_still_passes_because_the_check_compares_a_prefix():
+    assert C.build_result(200, reply_for(REF[:12], finish="length"), REF)["pass"] is True
+
+
+def test_a_difference_after_the_eighth_token_passes_and_is_reported():
+    got = REF[:20] + [999] + REF[21:30]
+    res = C.build_result(200, reply_for(got), REF)
+    assert res["pass"] is True and res["common_prefix_with_capture"] == 20 and res["first_difference"] == {"index": 20, "got": 999, "capture": REF[20]}
+
+
+@pytest.mark.parametrize("ref", [[], REF[:3], REF[:7]])
+def test_an_empty_or_short_capture_does_not_pass(ref):
+    """The old test was `n >= min(8, len(ref))`: with an empty capture the bar was 0 and any reply passed."""
+    res = C.build_result(200, reply_for(REF[:32]), ref)
+    assert res["pass"] is False and any("capture holds" in w for w in res["why"])
+
+
+@pytest.mark.parametrize("ids", [[], REF[:3], REF[:7]])
+def test_an_empty_or_short_reply_does_not_pass(ids):
+    res = C.build_result(200, reply_for(ids, text="<svg/>"), REF)
+    assert res["pass"] is False and any("returned" in w for w in res["why"])
+
+
+def test_a_difference_inside_the_first_eight_tokens_does_not_pass():
+    res = C.build_result(200, reply_for(REF[:5] + [999] + REF[6:30]), REF)
+    assert res["pass"] is False and any("leading ids match" in w for w in res["why"])
+
+
+@pytest.mark.parametrize("text", ["", "   \n"])
+def test_empty_text_does_not_pass(text):
+    res = C.build_result(200, reply_for(REF[:32], text=text), REF)
+    assert res["pass"] is False and any("text is empty" in w for w in res["why"])
+
+
+def test_a_token_count_that_disagrees_with_the_ids_does_not_pass():
+    res = C.build_result(200, reply_for(REF[:32], completion=31), REF)
+    assert res["pass"] is False and any("completion_tokens" in w for w in res["why"])
+
+
+def test_a_wrong_prompt_length_a_bad_status_or_an_odd_finish_reason_does_not_pass():
+    assert C.build_result(200, reply_for(REF[:32], prompt=900), REF)["pass"] is False
+    assert C.build_result(500, reply_for(REF[:32]), REF)["pass"] is False
+    assert C.build_result(200, reply_for(REF[:32], finish="error"), REF)["pass"] is False
+
+
+@pytest.mark.parametrize("reply", [{}, {"choices": []}, {"choices": [{}]}, {"choices": [{"message": {"content": "x"}, "finish_reason": "stop", "token_ids": None}],
+                                                                           "usage": {"prompt_tokens": 1060, "completion_tokens": 0}}, [], None])
+def test_a_reply_of_the_wrong_shape_fails_with_a_reason_and_does_not_raise(reply):
+    res = C.build_result(200, reply, REF)
+    assert res["pass"] is False and res["why"]
+
+
+def test_every_reason_is_listed_not_only_the_first():
+    res = C.build_result(500, reply_for([], text="", prompt=5), [])
+    assert res["pass"] is False and len(res["why"]) >= 5

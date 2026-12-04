@@ -1558,3 +1558,54 @@ def test_a_piece_is_never_longer_than_one_token_plus_the_three_held_bytes():
     ids = _ids_for_bytes(tok, b"\xe4\xb8" + b"\xff" * 200)
     p = S._Pieces(tok)
     assert max(len(p.add(i).encode()) for i in ids) <= 3 * (1 + 3)
+
+
+# ---- options that used to be accepted and ignored without a word (review of PR 913, round 10) -------------------------------------------
+
+def _with_image_url(**image_url):
+    return {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_url(png()), **image_url}}]}]}
+
+
+def test_detail_auto_or_absent_is_served_like_a_plain_image_url(server):
+    assert chat(_with_image_url())[0] == 200
+    assert chat(_with_image_url(detail="auto"))[0] == 200
+
+
+@pytest.mark.parametrize("detail", ["high", "low", "HIGH", 3, None, ""])
+def test_a_detail_other_than_auto_is_refused_because_the_image_is_always_processed_the_same_way(server, detail):
+    s, _, r = chat(_with_image_url(detail=detail))
+    assert s == 400 and "detail" in r["error"]["message"] and server.dec.prefills == 0
+
+
+def test_an_unknown_key_in_image_url_is_refused_and_named(server):
+    s, _, r = chat(_with_image_url(resize="fit", other=1))
+    assert s == 400 and "other" in r["error"]["message"] and "resize" in r["error"]["message"]
+
+
+def test_an_unknown_key_on_a_part_or_a_message_is_refused_and_named(server):
+    body = _with_image_url()
+    body["messages"][0]["content"][0]["cache_control"] = {"type": "ephemeral"}
+    s, _, r = chat(body)
+    assert s == 400 and "cache_control" in r["error"]["message"]
+    body = _with_image_url()
+    body["messages"][0]["name"] = "alice"
+    s, _, r = chat(body)
+    assert s == 400 and "name" in r["error"]["message"]
+    body = {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "lang": "en"},
+                                                       {"type": "image_url", "image_url": {"url": data_url(png())}}]}]}
+    s, _, r = chat(body)
+    assert s == 400 and "lang" in r["error"]["message"]
+    assert server.dec.prefills == 0
+
+
+def test_a_request_with_only_text_and_one_image_url_still_works(server):
+    s, _, r = chat({"messages": [{"role": "system", "content": "be brief"},
+                                 {"role": "user", "content": [{"type": "text", "text": "redraw this"}, {"type": "image_url", "image_url": {"url": data_url(png()), "detail": "auto"}}]}]})
+    assert s == 200 and r["choices"][0]["message"]["content"] == server.svg
+
+
+def test_a_model_name_that_is_not_this_one_is_ignored_and_the_reply_says_so(server):
+    s, _, r = chat(ask(model="gpt-4o"))
+    assert s == 200 and any("model" in n and "gpt-4o" in n for n in r["notes"])
+    s, _, r = chat(ask(model=S.MODEL_ID))
+    assert s == 200 and not any("model" in n for n in r.get("notes", []))

@@ -20,6 +20,9 @@ The rules, each answered with a 400 and a sentence that says what to change:
   * the image is limited in bytes, in pixels and in each side (see below), and its header is checked before any pixel is decoded;
   * text parts are accepted and ignored (the model's prompt is fixed: `<image> SVG:`), as are system messages. The reply says so in `notes`;
   * decoding is greedy. `temperature`, `top_p` and `seed` are checked and ignored, and the reply says so in `notes`;
+  * a key the server does not read is refused in the same way: an extra key on a message, on a part or on the `image_url` object, and a `detail` other
+    than `auto`. The image is always processed the same way, so another `detail` would be accepted and ignored. `model` is not checked against this
+    server's name; a different name is served anyway and the reply says so in `notes`;
   * any field the server does not know is refused. Ignoring `tools`, `n` or `response_format` would answer a different question.
 
 The reply is the generated SVG text in `choices[0].message.content`. `finish_reason` is `stop` when the model ended the text itself and `length`
@@ -132,18 +135,35 @@ def max_body_bytes(limits=None) -> int:
     return (lim["max_image_bytes"] + 2) // 3 * 4 + MAX_JSON_OVERHEAD
 
 
+def _only_keys(obj, allowed, where):
+    """Refuse a key the server would otherwise take and ignore. The message names the keys and says which ones are read."""
+    extra = sorted(str(k) for k in obj if k not in allowed)
+    if extra:
+        raise RequestError(f"{where}: unsupported key(s) {', '.join(extra[:5])}; the server reads only {', '.join(sorted(allowed))}"[:300])
+
+
 def _image_part(part, where):
     if not isinstance(part, dict):
         raise RequestError(f"{where} must be an object")
     kind = part.get("type")
     if kind == "text":
+        _only_keys(part, ("type", "text"), where)
         if not isinstance(part.get("text"), str):
             raise RequestError(f"{where}: a text part needs a string `text`")
         return None
     if kind != "image_url":
         raise RequestError(f"{where}: part type must be 'text' or 'image_url', got {kind!r}"[:200])
+    _only_keys(part, ("type", "image_url"), where)
     iu = part.get("image_url")
-    url = iu.get("url") if isinstance(iu, dict) else iu if isinstance(iu, str) else None
+    if isinstance(iu, dict):
+        _only_keys(iu, ("url", "detail"), f"{where}.image_url")
+        # The image is always processed the same way (the encoder has no low-detail mode), so a different `detail` would be accepted and
+        # ignored. "auto" is what clients send when they say nothing, so it is the only value that matches what the server does.
+        if "detail" in iu and iu["detail"] != "auto":
+            raise RequestError(f"{where}.image_url.detail must be 'auto' or absent: the image is always processed the same way")
+        url = iu.get("url")
+    else:
+        url = iu if isinstance(iu, str) else None
     if not isinstance(url, str):
         raise RequestError(f"{where}: image_url needs a string `url` (or an object with one)")
     return url
@@ -157,6 +177,7 @@ def extract_image_url(messages) -> tuple[str, bool]:
     for i, m in enumerate(messages):
         if not isinstance(m, dict):
             raise RequestError(f"messages[{i}] must be an object")
+        _only_keys(m, ("role", "content"), f"messages[{i}]")
         role, content = m.get("role"), m.get("content")
         if role not in ("user", "system"):
             raise RequestError(f"messages[{i}].role must be 'user' or 'system' (the model answers one image; it has no conversation)")
@@ -276,6 +297,7 @@ def parse_request(body: bytes, limits=None) -> dict:
         include_usage = so.get("include_usage", False)
     if "model" in obj and not isinstance(obj["model"], str):
         raise RequestError("model must be a string")
+    model_note = obj.get("model") not in (None, MODEL_ID)
     url, ignored = extract_image_url(obj.get("messages"))
     mt = obj.get("max_completion_tokens", obj.get("max_tokens", lim.get("max_tokens", 4096)))
     if not isinstance(mt, int) or isinstance(mt, bool) or not 1 <= mt <= CEIL["max_len"]:
@@ -293,6 +315,8 @@ def parse_request(body: bytes, limits=None) -> dict:
         notes.append("text and system messages are ignored: the prompt is fixed (<image> SVG:)")
     if sampling:
         notes.append(f"decoding is greedy; {', '.join(sampling)} ignored")
+    if model_note:
+        notes.append(f"model {obj['model'][:60]!r} is ignored: this server serves only {MODEL_ID}")
     return {"image_url": url, "max_tokens": mt, "stream": obj.get("stream", False), "return_token_ids": obj.get("return_token_ids", False),
             "include_usage": include_usage, "notes": notes}
 
