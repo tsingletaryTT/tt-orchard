@@ -780,3 +780,42 @@ def test_the_dense_defaults_of_the_pr_raise_no_missing_key_reason():
 def test_the_pr_fixtures_state_that_they_are_not_published_configs():
     for n in ("qwen4-pr51678-dense-defaults.json", "qwen4-pr51678-moe-defaults.json"):
         assert "NOT a published config" in load(n)["_source"]
+
+
+def test_a_moe_type_ignores_the_legacy_scheduling_keys_because_every_layer_is_moe():
+    """transformers' qwen4_moe builds a sparse block in every layer and has no decoder_sparse_step or mlp_only_layers (Copilot, PR 905)."""
+    for extra in ({"decoder_sparse_step": 2}, {"mlp_only_layers": list(range(40))}, {"decoder_sparse_step": 4, "mlp_only_layers": [0, 1]}):
+        cfg = pr_moe()
+        cfg["text_config"].update(extra)
+        assert "mixture-of-experts layers (40 of 40)" in " ".join(verdict(cfg)["reasons"]), extra
+
+
+def test_a_moe_type_with_a_bad_expert_count_is_refused_and_not_counted():
+    cfg = pr_moe()
+    cfg["text_config"]["num_experts"] = "many"
+    out = verdict(cfg)
+    assert any("num_experts is" in r for r in out["reasons"])
+    assert not any("mixture-of-experts layers" in r for r in out["reasons"])
+
+
+def test_the_exp_type_keeps_its_scheduling_rule():
+    cfg = qwen4_dense()
+    cfg["text_config"].update({"num_experts": 8, "decoder_sparse_step": 2})
+    assert "mixture-of-experts layers (32 of 64)" in " ".join(verdict(cfg)["reasons"])
+
+
+@pytest.mark.parametrize("bad", [0, None, False, True, -3, 2.5, "8", [], {}])
+def test_a_moe_type_refuses_an_explicit_expert_count_that_is_not_a_positive_whole_number(bad):
+    """transformers' qwen4_moe config raises for num_experts <= 0; 0, null and false must not read as 'no experts' (Copilot, PR 905)."""
+    cfg = pr_moe()
+    cfg["text_config"]["num_experts"] = bad
+    reasons = verdict(cfg)["reasons"]
+    assert any(r.startswith("num_experts is") for r in reasons), reasons
+    assert not any("mixture-of-experts layers" in r for r in reasons)
+
+
+def test_a_legacy_type_still_reads_zero_or_null_experts_as_a_dense_model():
+    for v in (0, None):
+        cfg = qwen4_dense()
+        cfg["text_config"]["num_experts"] = v
+        assert not any(r.startswith("num_experts is") for r in verdict(cfg)["reasons"])
