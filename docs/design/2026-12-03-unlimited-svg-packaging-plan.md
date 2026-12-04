@@ -2,7 +2,7 @@
 
 Model: `baidu/Unlimited-SVG`, revision `b639846504cd82058351bd2db65da17c4a848b6c` (the commit the local download recorded), MIT licence (`LICENSE` in the repository, `license: mit` in its card).
 A 3.3B image-to-SVG model derived from DeepSeek-OCR: a SAM and CLIP encoder, a linear projector, and a 12-layer mixture-of-experts decoder. The prompt is fixed (`<image> SVG:`) and
-decoding is greedy. Status of the decoder port and the CPU proofs: `docs/run-logs/2026-12-03-unlimited-svg-mirror.md`. The port has not run on a chip.
+decoding is greedy. Status of the decoder port and the CPU proofs: `docs/run-logs/2026-12-03-unlimited-svg-mirror.md`. The host-router path of the port has run on a chip and passed the hardware test (options and limits: `docs/run-logs/2026-12-03-unlimited-svg-chip-run.md`).
 
 ## What shape the package takes
 
@@ -17,7 +17,7 @@ Bundle contents:
 |---|---|
 | `tt_kernel_manifest.json`, `install.sh`, `run.sh`, `requirements.txt` | written by `tt-model package-thin` inside `can stage` |
 | `unlimited_svg_model.py` (runner file named by `model_py`) and `extra_code/unlimited_svg_asgi.py` | new: the server |
-| `extra_code/unlimited_svg_port.py` | `scripts/unlimited_svg/ttnn_port.py` after it passes the chip test |
+| `extra_code/unlimited_svg_port.py` | `scripts/unlimited_svg/ttnn_port.py` (it passed the chip test with the host router, SDPA decode and bf16 experts; see the chip-run log) |
 | `extra_code/unlimited_svg_encoder.py` | new: SAM, CLIP and projector on the host, plus the embedding merge (below) |
 | `LICENSE` (MIT, Baidu), `NOTICE`, card | copied; card needs `## Expected performance` and `## Limitations` for `card_profile = "catalog"` |
 
@@ -49,7 +49,7 @@ SAM ViT-B at a 2048 input and CLIP-L run in torch on the CPU. Their cost on this
 
 ## What is missing, in order
 
-1. Chip parity of `ttnn_port.py` (`HANDOFF.md` ladder). Everything else waits on it.
+1. Chip parity of `ttnn_port.py` (`HANDOFF.md` ladder). Done for the host-router path on 2026-12-03 (chip-run log); anything that packages a different option (`router="device"`, `decode_attn="matmul"`, bfp8) needs its own chip result.
 2. The encoder module and merge, checked against the captures (CPU, can start now).
 3. The ASGI server and a request validator (CPU, can start now; test with the torch stand-in port).
 4. Decode length. KV cache is 61 KB per token (12 layers x 2 x 10 heads x 128 x 2 bytes), so 32,768 tokens would be 2 GB and fits; the decode op and the per-step cost at that length are untested. The sample run produced 273 tokens, and the model's card should be read for how long its SVGs get before the cap is set.
