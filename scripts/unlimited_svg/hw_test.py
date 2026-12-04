@@ -130,12 +130,15 @@ def main():
     ap.add_argument("--max-len", type=int, default=2048)
     ap.add_argument("--decode-steps", type=int, default=8)
     ap.add_argument("--device-id", type=int, default=0)
-    pre = argparse.ArgumentParser(add_help=False)
-    pre.add_argument("--out")
-    known, _ = pre.parse_known_args()
-    if known.out:
-        Path(known.out).unlink(missing_ok=True)   # an older result must not stand for this run, even when the other arguments are refused below
-    a = ap.parse_args()
+    a = ap.parse_args()                      # --help and usage errors exit here, before anything on disk is touched
+    out = Path(a.out)
+    if out.exists() or out.is_symlink():
+        # An older result must not stand for this run, and it is evidence, so it is moved aside (replacing an older .previous), not deleted.
+        # This happens as soon as the arguments have parsed, so a refusal in the value checks below leaves no old pass at --out either.
+        try:
+            out.replace(out.with_name(out.name + ".previous"))
+        except OSError as e:
+            sys.exit(f"cannot move the existing --out aside ({e}); move or remove it and run again")
     if a.decode_steps < 1:
         sys.exit("--decode-steps must be at least 1: with none, the decode loop and its checks do not run")
     res = {"config": vars(a), "prefill": {}, "decode": {}}

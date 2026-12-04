@@ -74,4 +74,6 @@ routing weights replaced by 1, `is_causal=False`, and a sign flip in the rotate-
 
 ## What a chip will probably break first
 
+(Written before the chip run. The first chip run, in `2026-12-03-unlimited-svg-chip-run.md`, needed none of the fallbacks below for the host-router path.)
+
 In order of likelihood (also in `HANDOFF.md`): the decode `reshape` of one token to `[1, 1, 10, 128]` (heads placed in the tile row dimension); the non-paged `scaled_dot_product_attention_decode` with these shapes; the prefill SDPA at 1,088 rows (may need a multiple of 256); `matmul(..., dtype=float32)` for the one-hot add-back; `ttnn.embedding` with a tile-layout table as the gather source.
