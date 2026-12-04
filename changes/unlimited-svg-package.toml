@@ -1,3 +1,4 @@
 target = "0.9.216"
 summary = "Unlimited-SVG package: a host image encoder checked against the Hugging Face captures, an ASGI server that takes one image as a data URL with bounded image size, and a can spec with a dry build (not booted on a chip)."
 kind = "feature"
+pr = 913
