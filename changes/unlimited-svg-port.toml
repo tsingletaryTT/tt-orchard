@@ -1,0 +1,4 @@
+target = "0.9.215"
+summary = "CPU mirror, ttnn port and hardware test for the Unlimited-SVG decoder (host-router path run on a chip; see the chip-run log for what is and is not validated), with a packaging plan."
+kind = "feature"
+pr = 909
