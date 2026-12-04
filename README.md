@@ -1161,6 +1161,16 @@ layer, the same on every die and not divided by the chip count. `--context` and 
 and a note says so. A latent mixture of experts (`routed_expert_hidden_size` below the hidden size) is counted with its experts at the latent width.
 The comparison with three published hybrid bundles is in `docs/run-logs/2026-11-23-tier-plan-vs-published-cards.md`, and the one with Hy4-flash is in `docs/run-logs/2026-11-25-tier-plan-vs-hy4-flash.md`.
 
+#### Structured decisions: `tt-orchard systemone-check`
+
+`tt-orchard systemone-check URL [--model NAME] [--cases FILE] [--reference FILE] [--repeats N] [--expect-501] [--tokenizer DIR] [--json]` sends decision
+requests to `POST /v1/systemone` on a server that is already running on this machine (vLLM 0.33.0 with the plugin of vllm-tt-plugin PR 360). It checks the
+answer against the contract in `orchard/systemone_contract.py` (probabilities sum to 1, one per label, `label_mass` in (0, 1], `choice` is the largest
+probability), that repeats at temperature 0 agree, that the answer depends on the state, and, with a reference file, that label probabilities and label mass are
+close to a CPU run. HTTP 501 (architecture outside vLLM's table) and the plugin's refusal under speculative decoding each fail under their own name; `--expect-501`
+records a 501 as the expected result. It opens no device and needs no lease. `tt-orchard plan SNAPSHOT_DIR` now also says whether the checkpoint's architecture
+is in vLLM's table. The limits can be changed: `--min-mass` (smallest accepted label mass, default 0.5), `--repeat-tol` (how far repeated answers may differ, default 1e-6), and, with `--reference`, `--max-prob-diff` and `--max-mass-diff` (largest accepted differences from the CPU run, both default 0.30 and provisional). Nothing has run on a board yet; the draft handoff is `docs/run-logs/2026-12-03-systemone-chip-run-handoff-DRAFT.md` (issue 878).
+
 #### Speech models: `tt-orchard speech-check`
 
 A speech model takes speech in and gives text, or takes text and gives speech. Without `--speech-clips` (next section) a preflight for one ends with a
