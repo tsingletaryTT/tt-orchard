@@ -6432,3 +6432,5 @@ Review of PR 906 (Copilot, three findings, all real). (1) The Hy4-flash first-st
 
 - Review of PR 912, round 1 (Copilot, four findings, all real). An explicit `--indexer-budget` is applied after the width preset and checked against the final positions; the long-prompt bound uses the requested `--n-new`; indexers are found by `token_budget` and `compress_ratio` because transformers' default branch (`fe095140`) dropped `block_topk` that the merge (`e5f7ee3`) has; the cached decode turns EOS stopping off instead of forcing a minimum length. Tests pass on venvs built from both commits. Eight mutations each turned a test red.
 
+- Review of PR 912, round 2 (Copilot, two findings, both real). `--reference-only` now runs the long-prompt checks of `make` (the stored prompt is the last prompt, above twice the budget, within the positions with the requested `--n-new`) and the indexer rule, and the manifest is written before the reference with a `status` (`reference_pending`, `reference_refused`, `complete`, `checkpoint_only`), so a refused or crashed run leaves a record and a retry keeps the long prompt. Six mutations each turned a test red.
+

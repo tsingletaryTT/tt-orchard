@@ -357,3 +357,99 @@ print(json.dumps({"plain": plain, "cached": cached}))
     assert done.returncode == 0, done.stderr[-1500:]
     got = json.loads(done.stdout.strip().splitlines()[-1])
     assert len(got["cached"]) == 6 and got["cached"] == got["plain"], got
+
+
+# ---- review of PR 912, round 2 ---------------------------------------------------------------------------------
+
+def _snapshot(tmp_path, long_prompt=480, budget=8, manifest=True, last_len=None):
+    """A snapshot directory with a config, prompts and manifest and no weights: enough to reach the checks that run before any model loads."""
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    cfg = mk.build_config("dense", 4, family="qwen4", indexer_budget=budget)
+    (snap / "config.json").write_text(json.dumps(cfg))
+    prompts = mk.make_prompts(1, last_len if last_len is not None else long_prompt)
+    (snap / "prompts.json").write_text(json.dumps({"prompts": prompts}))
+    if manifest:
+        (snap / "tiny-qwen4-manifest.json").write_text(json.dumps({"long_prompt": long_prompt, "family": "qwen4", "variant": "dense", "seed": 1}))
+    return snap
+
+
+def test_a_reference_refresh_enforces_the_long_prompt_bound_with_the_requested_n_new(tmp_path, capsys):
+    """Copilot, round 2, finding 1. A snapshot made with --long-prompt 480 --n-new 8 fits 512 positions; refreshing it with --n-new 40 does not."""
+    snap = _snapshot(tmp_path)
+    assert mk.reference_only(snap, n_new=40) == 2
+    err = capsys.readouterr().err
+    assert "long-prompt" in err and "40 generated" in err
+    assert not (snap / "reference").exists()
+
+
+def test_a_reference_refresh_refuses_a_stored_long_prompt_that_is_not_in_the_prompts(tmp_path, capsys):
+    """The manifest says the long prompt has 480 ids; the last prompt has 300. The rule would be checking a prompt that is not there."""
+    snap = _snapshot(tmp_path, long_prompt=480, last_len=300)
+    assert mk.reference_only(snap, n_new=8) == 2
+    assert "480" in capsys.readouterr().err and not (snap / "reference").exists()
+
+
+def test_a_manifest_that_cannot_be_read_stops_a_refresh_with_exit_2_and_no_traceback(tmp_path, capsys):
+    snap = _snapshot(tmp_path)
+    (snap / "tiny-qwen4-manifest.json").write_text("{not json")
+    assert mk.reference_only(snap, n_new=8) == 2
+    assert "manifest" in capsys.readouterr().err
+
+
+def _make_with_reference(monkeypatch, tmp_path, fake):
+    monkeypatch.setattr(mk, "run_reference", fake)
+    out = tmp_path / "out"
+    return out, lambda: mk.make(out, "dense", 3, 4, tokenizer=False, reference=True, weight_scale=1.0, n_new=8, long_prompt=None)
+
+
+def test_the_manifest_exists_before_the_reference_runs_and_says_it_is_pending(monkeypatch, tmp_path):
+    """Copilot, round 2, finding 2."""
+    seen = {}
+
+    def fake(snapshot, prompts, out_dir, **kw):
+        seen["manifest"] = json.loads((snapshot / "tiny-qwen4-manifest.json").read_text())
+        return {}
+    out, go = _make_with_reference(monkeypatch, tmp_path, fake)
+    assert go() == 0
+    assert seen["manifest"]["status"] == "reference_pending" and seen["manifest"]["family"] == "qwen4_exp"
+    assert json.loads((out / "tiny-qwen4-manifest.json").read_text())["status"] == "complete"
+
+
+def test_a_refused_reference_leaves_a_manifest_that_says_refused_and_keeps_the_long_prompt(monkeypatch, tmp_path):
+    def fake(snapshot, prompts, out_dir, **kw):
+        raise mk.ReferenceRefused("the long prompt did not exercise the indexer")
+    out, go = _make_with_reference(monkeypatch, tmp_path, fake)
+    monkeypatch.setattr(mk, "check_long_prompt", lambda *a, **k: None)
+    assert mk.make(out, "dense", 3, 4, tokenizer=False, reference=True, weight_scale=1.0, n_new=8, long_prompt=40) == 3
+    man = json.loads((out / "tiny-qwen4-manifest.json").read_text())
+    assert man["status"] == "reference_refused" and man["long_prompt"] == 40 and "did not exercise" in man["reference_error"]
+
+
+def test_a_crash_during_the_reference_leaves_a_pending_manifest(monkeypatch, tmp_path):
+    def fake(snapshot, prompts, out_dir, **kw):
+        raise RuntimeError("killed")
+    out, go = _make_with_reference(monkeypatch, tmp_path, fake)
+    with pytest.raises(RuntimeError):
+        go()
+    assert json.loads((out / "tiny-qwen4-manifest.json").read_text())["status"] == "reference_pending"
+
+
+def test_a_checkpoint_without_a_reference_says_checkpoint_only(tmp_path):
+    out = tmp_path / "bare"
+    assert mk.make(out, "dense", 3, 4, tokenizer=False, reference=False, weight_scale=1.0) == 0
+    assert json.loads((out / "tiny-qwen4-manifest.json").read_text())["status"] == "checkpoint_only"
+
+
+@needs_pr
+def test_a_retry_after_a_refused_reference_keeps_the_indexer_rule(tmp_path):
+    """Copilot, round 2, finding 1 (second half). Zero weights are refused because the long prompt does not exercise the indexer. The
+    manifest of the refused run keeps the long prompt, so a --reference-only retry is refused for the same reason, not for a later one."""
+    out = tmp_path / "zero"
+    first = run_cli("--out", out, "--family", "qwen4", "--indexer-budget", 8, "--long-prompt", 40, "--weight-scale", 0, "--n-new", 8)
+    assert first.returncode == 3 and "did not exercise the indexer" in first.stderr
+    man = json.loads((out / "tiny-qwen4-manifest.json").read_text())
+    assert man["status"] == "reference_refused" and man["long_prompt"] == 40
+    retry = run_cli("--reference-only", out, "--n-new", 8)
+    assert retry.returncode == 3 and "did not exercise the indexer" in retry.stderr, retry.stderr[-600:]
+    assert json.loads((out / "tiny-qwen4-manifest.json").read_text())["status"] == "reference_refused"

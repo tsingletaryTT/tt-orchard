@@ -632,8 +632,10 @@ def run_reference(snapshot: Path, prompts: list[list[int]], out_dir: Path, *, n_
 # ---- the manifest and the driver ------------------------------------------------------------------------------------
 
 def write_manifest(out: Path, cfg: dict, variant: str, seed: int, layers: int, weight_scale: float, *, width: str = "tiny",
-                   overrides: dict | None = None, estimate: dict | None = None, long_prompt: int | None = None) -> dict:
-    """`size` holds the estimate made before the write (null when a snapshot made before the estimate existed is refreshed) and the
+                   overrides: dict | None = None, estimate: dict | None = None, long_prompt: int | None = None,
+                   status: str = "complete", reference_error: str | None = None) -> dict:
+    """`status` says how far the run got: `reference_pending` (written before the reference runs, so a crash leaves it), `reference_refused`
+    (with `reference_error`), `complete`, or `checkpoint_only` (no reference was requested). `size` holds the estimate made before the write (null when a snapshot made before the estimate existed is refreshed) and the
     bytes on disk now: the weights file, and every file except this manifest."""
     import torch
     import transformers
@@ -644,7 +646,7 @@ def write_manifest(out: Path, cfg: dict, variant: str, seed: int, layers: int, w
             "actual_weights_bytes": weights.stat().st_size if weights.is_file() else None,
             "actual_total_bytes": sum(p.stat().st_size for p in paths)}
     manifest = {"provisional": "built from public readings of an unreleased model; random weights", "variant": variant, "seed": seed,
-                "family": family_of(cfg), "long_prompt": long_prompt, "layers": layers, "weight_scale": weight_scale, "width": width, "overrides": dict(overrides or {}), "size": size,
+                "family": family_of(cfg), "long_prompt": long_prompt, "status": status, "reference_error": reference_error, "layers": layers, "weight_scale": weight_scale, "width": width, "overrides": dict(overrides or {}), "size": size,
                 "dimensions": cfg,
                 "shim_sha256": sha256(TEMPLATES / "qwen4_dense.py"), "torch": torch.__version__,
                 "transformers": transformers.__version__, "python": platform.python_version(), "files": files}
@@ -674,15 +676,37 @@ def make(out: Path, variant: str, seed: int, layers: int, *, tokenizer: bool, re
         write_tokenizer(transformers, out, cfg["vocab_size"])
     prompts = make_prompts(seed, long_prompt)
     write_json(out / "prompts.json", {"prompts": prompts, "note": "token ids in the byte-token range; no tokenizer is needed"})
+    kept = dict(width=width, overrides=overrides, estimate=estimate, long_prompt=long_prompt)
     if reference:
+        # The manifest is written before the reference, with the long prompt in it, so a crash or a refusal leaves a record of what was
+        # attempted and that it did not finish. A later --reference-only reads the long prompt from it and applies the same rule.
+        write_manifest(out, cfg, variant, seed, layers, weight_scale, status="reference_pending", **kept)
         try:
             run_reference(out, prompts, out / "reference", n_new=n_new, long_prompt=long_prompt)
         except ReferenceRefused as exc:
+            write_manifest(out, cfg, variant, seed, layers, weight_scale, status="reference_refused", reference_error=str(exc)[:2000], **kept)
             return refuse(str(exc), 3)
-    manifest = write_manifest(out, cfg, variant, seed, layers, weight_scale, width=width, overrides=overrides, estimate=estimate,
-                              long_prompt=long_prompt)
+    manifest = write_manifest(out, cfg, variant, seed, layers, weight_scale, status="complete" if reference else "checkpoint_only", **kept)
     say(f"wrote {out} ({manifest['size']['actual_total_bytes'] / GB:.2f} GB on disk)")
     return 0
+
+
+def snapshot_long_prompt(snapshot: Path, n_new: int):
+    """The long prompt a snapshot was made with (from its manifest, None when it has none), after the same checks `make` applies: the
+    stored prompt is the last one in prompts.json, and it is above twice the budget and fits the positions with `n_new` generated
+    tokens. ValueError when a file cannot be read or a check fails."""
+    try:
+        cfg = json.loads((snapshot / "config.json").read_text())
+        manifest_path = snapshot / "tiny-qwen4-manifest.json"
+        long_prompt = json.loads(manifest_path.read_text()).get("long_prompt") if manifest_path.is_file() else None
+        prompts = json.loads((snapshot / "prompts.json").read_text())["prompts"]
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
+        raise ValueError(f"cannot read the config, manifest or prompts of {snapshot}: {type(exc).__name__}: {exc}") from exc
+    if long_prompt is not None:
+        if not isinstance(prompts, list) or not prompts or not isinstance(prompts[-1], list) or len(prompts[-1]) != long_prompt:
+            raise ValueError(f"the manifest says the long prompt has {long_prompt!r} ids but the last prompt in prompts.json does not")
+        check_long_prompt(cfg, long_prompt, n_new)
+    return long_prompt
 
 
 def reference_only(snapshot: Path, n_new: int = N_NEW) -> int:
@@ -691,17 +715,20 @@ def reference_only(snapshot: Path, n_new: int = N_NEW) -> int:
     if not prompts_path.is_file():
         return refuse(f"{prompts_path} is missing", 2)
     try:
-        manifest_path = snapshot / "tiny-qwen4-manifest.json"
-        long_prompt = json.loads(manifest_path.read_text()).get("long_prompt") if manifest_path.is_file() else None
+        long_prompt = snapshot_long_prompt(snapshot, n_new)         # the bounds check of `make`, on every path
+    except ValueError as exc:
+        return refuse(str(exc), 2)
+    try:
         run_reference(snapshot, json.loads(prompts_path.read_text())["prompts"], snapshot / "reference", n_new=n_new, long_prompt=long_prompt)
     except ReferenceRefused as exc:
+        refresh_manifest(snapshot, status="reference_refused", reference_error=str(exc)[:2000])
         return refuse(str(exc), 3)
     refresh_manifest(snapshot)
     say(f"wrote {snapshot / 'reference'} and refreshed the manifest")
     return 0
 
 
-def refresh_manifest(snapshot: Path) -> dict:
+def refresh_manifest(snapshot: Path, status: str = "complete", reference_error: str | None = None) -> dict:
     """Rewrite the manifest's file inventory to match the snapshot on disk, keeping the variant, seed and layer count it already had
     (or reading them from config.json when the snapshot has no manifest). A reference run adds or replaces files the manifest covers."""
     cfg = json.loads((snapshot / "config.json").read_text())
@@ -713,7 +740,7 @@ def refresh_manifest(snapshot: Path) -> dict:
     estimate = {"weights": was.get("estimated_weights_bytes"), "total": was.get("estimated_total_bytes")}      # the estimate made at write time
     return write_manifest(snapshot, cfg, variant, old.get("seed", seed), old.get("layers", cfg["num_hidden_layers"]),
                           old.get("weight_scale", 1.0), width=old.get("width", "unknown"), overrides=old.get("overrides"), estimate=estimate,
-                          long_prompt=old.get("long_prompt"))
+                          long_prompt=old.get("long_prompt"), status=status, reference_error=reference_error)
 
 
 def main(argv=None) -> int:
