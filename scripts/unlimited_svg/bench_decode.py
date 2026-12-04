@@ -26,7 +26,7 @@ process (warm cache) before the variants run; the difference is the compile and 
 
 The result file always gets written: after a crash, and after a failed `close_device` too (kept as `teardown_crash`, next to the run's own `crash`).
 An existing `--out` is moved to `<out>.previous` once the arguments parse (`--help` and usage errors touch nothing). Exit status: 0 the run completed,
-1 a non-finite logits cosine, 2 a crash or a failed teardown. The verdict (`compute_verdict`) judges only that the run completed and every cosine is
+1 a non-finite logits cosine, 2 a crash or a failed teardown, 130 Ctrl-C, 143 SIGTERM (the result is written and marked `interrupted`, and it fails). The verdict (`compute_verdict`) judges only that the run completed and every cosine is
 a finite number. It does not judge accuracy: the numbers are for speed, and `hw_test.py` and `check_reuse.py` hold the accuracy floors.
 
 It also records what each variant produced: top-1 agreement with the capture's next id at every step, and logits cosine against the capture for the
@@ -45,6 +45,7 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import interrupts  # noqa: E402
 
 
 VARIANTS = ("legacy", "static", "traced")
@@ -75,6 +76,8 @@ def compute_verdict(res):
         why.append("crash")
     if "teardown_crash" in res:
         why.append("teardown failed")
+    if res.get("interrupted"):
+        why.append(f"the run was interrupted ({res.get('interrupted_by', 'unknown signal')}) before it finished")
     variants = res.get("variants") or {}
     if not variants and "crash" not in res:
         why.append("no variant was measured")
@@ -153,7 +156,8 @@ def main():
     if dups:
         sys.exit(f"--variants names {', '.join(dups)} twice; each variant runs once, because the second row would replace the first under one name")
     res = {"config": vars(a), "variants": {}}
-    dev = None
+    dev, interrupt_code = None, 0
+    restore_sigterm = interrupts.terminate_as_interrupt()      # SIGTERM becomes an interrupt, so the result is written
     try:
         import ttnn
         import ttnn_port as P
@@ -204,6 +208,8 @@ def main():
         if "static" in logits_by_variant and "traced" in logits_by_variant:
             res["traced_equals_untraced_first8"] = all(torch.equal(x, y) for x, y in zip(logits_by_variant["static"], logits_by_variant["traced"]))
             res["traced_vs_untraced_cos_first8"] = [cos(x, y) for x, y in zip(logits_by_variant["static"], logits_by_variant["traced"])]
+    except KeyboardInterrupt as e:  # Ctrl-C or SIGTERM: the variants finished so far are kept, the run is marked failed
+        interrupt_code = interrupts.record(res, e)
     except Exception:  # noqa: BLE001 - the traceback goes into the result file
         res["crash"] = traceback.format_exc()
     finally:
@@ -211,14 +217,18 @@ def main():
             if dev is not None:
                 import ttnn
                 ttnn.close_device(dev)
+        except KeyboardInterrupt as e:  # an interrupt while the device closes: the device may still be open, so this fails too
+            res["teardown_crash"] = traceback.format_exc()
+            interrupt_code = interrupts.record(res, e)
         except Exception:  # noqa: BLE001 - kept next to the run's own traceback; the measurements are still written
             res["teardown_crash"] = traceback.format_exc()
         finally:
+            restore_sigterm()
             why = compute_verdict(res)
             res["verdict"] = {"pass": not why, "reasons": why}
             out_path.write_text(json.dumps(res, indent=1))
     print(json.dumps(res["verdict"]), flush=True)
-    sys.exit(2 if ("crash" in res or "teardown_crash" in res) else (0 if not why else 1))
+    sys.exit(interrupt_code or (2 if ("crash" in res or "teardown_crash" in res) else (0 if not why else 1)))
 
 
 if __name__ == "__main__":

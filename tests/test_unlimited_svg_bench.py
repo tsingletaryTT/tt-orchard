@@ -3,6 +3,8 @@
 """CPU check of `bench_decode.py` through the torch stand-in for ttnn: the flags that shape a measurement reach the port, and the result file
 holds what a reader needs. The timings from the stand-in mean nothing; only the wiring is checked."""
 import json
+import os
+import signal
 import sys
 
 import pytest
@@ -34,12 +36,17 @@ def run_bench_raw(tmp_path, path, monkeypatch, argv_tail, cap=None):
     if cap is not None:
         torch.save(cap, capf)
     monkeypatch.setattr(sys, "argv", ["bench_decode.py", "--weights", str(path), "--cap", str(capf), "--out", str(out), *argv_tail])
-    with pytest.raises(SystemExit) as e:
-        bench_decode.main()
     try:
-        return e.value.code, (json.loads(out.read_text()) if out.exists() else None)
+        bench_decode.main()
+        code = "main returned"
+    except SystemExit as e:
+        code = e.code
+    except KeyboardInterrupt:                                      # an interrupt that escapes main must not abort the test run
+        code = "KeyboardInterrupt escaped main"
+    try:
+        return code, (json.loads(out.read_text()) if out.exists() else None)
     except json.JSONDecodeError:
-        return e.value.code, None
+        return code, None
 
 
 def good_cap(seed=3):
@@ -263,3 +270,68 @@ def test_the_verdict_checks_each_rows_label_and_moe_path():
 def test_a_saved_result_is_re_judged_from_its_json_the_same_way():
     res = json.loads(json.dumps(saved("static", requested="static,traced")))
     assert bench_decode.compute_verdict(res) != []
+
+
+# ---- an interrupt between variants is not a pass (Copilot review of PR 911, round 6) -------------------------------------------------------
+@pytest.fixture()
+def sigterm_sentinel():
+    """If SIGTERM reaches the process while the script has no handler of its own, the test fails and pytest is not killed."""
+    def sentinel(signum, frame):
+        raise RuntimeError("SIGTERM reached the process and the script had no handler of its own")
+    old = signal.signal(signal.SIGTERM, sentinel)
+    yield sentinel
+    signal.signal(signal.SIGTERM, old)
+
+
+def interrupt_at(monkeypatch, where, n, how):
+    real, calls = getattr(ttnn_port.UnlimitedSVGPort, where), []
+
+    def wrapper(self, *a, **k):
+        calls.append(1)
+        if len(calls) == n:
+            if how == "int":
+                raise KeyboardInterrupt
+            os.kill(os.getpid(), signal.SIGTERM)
+            for _ in range(1000):
+                pass
+        return real(self, *a, **k)
+    monkeypatch.setattr(ttnn_port.UnlimitedSVGPort, where, wrapper)
+
+
+@pytest.mark.parametrize("how,code,by", [("int", 130, "SIGINT"), ("term", 143, "SIGTERM")])
+@pytest.mark.parametrize("where,n,done", [("reset", 2, 0), ("reset", 3, 1), ("reset", 4, 2), ("prefill", 2, 1), ("decode", 10, 0), ("decode_static", 10, 1), ("decode_static", 40, 2)])
+def test_an_interrupt_between_or_inside_variants_writes_a_failed_result(tiny, tmp_path, monkeypatch, sigterm_sentinel, how, code, by, where, n, done):
+    """Variants legacy, static, traced: the interrupt lands before or inside one of them. Only finished variants have rows. (The port's constructor
+    calls `reset` once, so the first `reset` of a variant is the second call; each static or traced variant makes 34 `decode_static` calls.)"""
+    interrupt_at(monkeypatch, where, n, how)
+    got, res = run_bench_raw(tmp_path, tiny[1], monkeypatch, [*FAST[:-2], "--variants", "legacy,static,traced"], good_cap())
+    assert got == code and res is not None
+    assert res["interrupted"] is True and res["interrupted_by"] == by
+    assert len(res["variants"]) == done
+    assert res["verdict"]["pass"] is False and any("interrupted" in x for x in res["verdict"]["reasons"])
+    assert signal.getsignal(signal.SIGTERM) is sigterm_sentinel
+
+
+def test_an_interrupt_in_a_single_variant_run_leaves_no_row_and_no_pass(tiny, tmp_path, monkeypatch, sigterm_sentinel):
+    interrupt_at(monkeypatch, "decode_static", 20, "int")
+    got, res = run_bench_raw(tmp_path, tiny[1], monkeypatch, [*FAST[:-2], "--variants", "static"], good_cap())
+    assert got == 130 and res["variants"] == {} and res["verdict"]["pass"] is False
+
+
+@pytest.mark.parametrize("how,code", [("int", 130), ("term", 143)])
+def test_an_interrupt_while_the_device_closes_fails_a_run_that_had_finished(tiny, tmp_path, monkeypatch, sigterm_sentinel, how, code):
+    def interrupted_close(dev):
+        if how == "int":
+            raise KeyboardInterrupt
+        os.kill(os.getpid(), signal.SIGTERM)
+        for _ in range(1000):
+            pass
+    monkeypatch.setattr(sys.modules["ttnn"], "close_device", interrupted_close)
+    got, res = run_bench_raw(tmp_path, tiny[1], monkeypatch, FAST, good_cap())
+    assert got == code and list(res["variants"]) == ["static"] and res["interrupted"] is True and "teardown_crash" in res
+    assert res["verdict"]["pass"] is False
+
+
+def test_a_saved_interrupted_bench_result_fails_the_verdict():
+    res = {**saved("static"), "interrupted": True, "interrupted_by": "SIGINT"}
+    assert any("interrupted" in x for x in bench_decode.compute_verdict(json.loads(json.dumps(res))))

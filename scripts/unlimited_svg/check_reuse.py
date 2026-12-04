@@ -13,7 +13,9 @@ first capture again at the end shows that a second use of the same prompt still 
 A round that decodes from a previous prompt's cache or from overwritten buffers fails here. The timing of `enable_trace` after the first round is
 the cost of a recapture on warm kernels.
 
-Exit status: 0 pass, 1 a round failed, 2 a crash. The result file holds the rounds, the timings, the host load average and the verdict.
+Exit status: 0 pass, 1 a round failed, 2 a crash or a failed teardown, 130 Ctrl-C, 143 SIGTERM. The result file holds the rounds, the timings, the host load
+average and the verdict. It also records the caps that were asked for (`config.caps`), `rounds_requested` and `rounds_completed`. An interrupted run is marked
+`interrupted`, and the verdict passes only when the rounds completed equal the rounds requested, in the order asked for, with at least two of them.
 """
 import argparse
 import json
@@ -28,6 +30,7 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import interrupts  # noqa: E402
 
 DECODE_LOGITS_COS_MIN = 0.99          # the same floor hw_test.py holds the decode logits to
 
@@ -51,9 +54,25 @@ def compute_verdict(res):
         why.append("crash")
     if "teardown_crash" in res:
         why.append("teardown failed")
+    if res.get("interrupted"):
+        why.append(f"the run was interrupted ({res.get('interrupted_by', 'unknown signal')}) before it finished")
     rounds = res.get("rounds") or []
     if not rounds and "crash" not in res:
         why.append("no round ran")
+    # Reuse is what this check is for: every round that was asked for must have run, each on the capture asked for in that position.
+    caps = (res.get("config") or {}).get("caps")
+    if not isinstance(caps, list) or not all(isinstance(c, str) for c in caps):
+        why.append("the requested caps are not recorded in the config")
+    else:
+        if len(caps) < 2:
+            why.append(f"{len(caps)} capture(s) requested: reuse needs at least two rounds")
+        if len(rounds) != len(caps):
+            why.append(f"{len(rounds)} of {len(caps)} rounds completed")
+        for n, (r, cap) in enumerate(zip(rounds, caps)):
+            if r.get("round") != n:
+                why.append(f"round at position {n} has the round number {r.get('round')!r}")
+            if r.get("cap") != Path(cap).name:
+                why.append(f"round {n} served {r.get('cap')!r}, the capture asked for in that position is {Path(cap).name!r}")
     for r in rounds:
         tag = f"round {r.get('round')} ({r.get('cap')})"
         steps = r.get("steps")
@@ -96,6 +115,7 @@ def main():
         sys.exit("--steps must be from 1 to 8 (a capture holds the logits of 8 decode steps)")
     res = {"config": vars(a), "rounds": []}
     dev, code = None, 2
+    restore_sigterm = interrupts.terminate_as_interrupt()      # SIGTERM becomes an interrupt, so the result is written
     try:
         import ttnn
         import ttnn_port as P
@@ -126,6 +146,8 @@ def main():
             res["rounds"].append(rec)
             print(json.dumps({k: rec[k] for k in ("round", "cap", "enable_trace_seconds", "median_traced_step_s", "top1_matches")}), flush=True)
         code = 0                              # the verdict is computed once, in the finally block, from the whole result
+    except KeyboardInterrupt as e:  # Ctrl-C or SIGTERM: the rounds so far are kept, the run is marked failed
+        code = interrupts.record(res, e)
     except Exception:  # noqa: BLE001 - the traceback goes into the result file
         res["crash"] = traceback.format_exc()
         code = 2
@@ -134,10 +156,15 @@ def main():
             if dev is not None:
                 import ttnn
                 ttnn.close_device(dev)
+        except KeyboardInterrupt as e:  # an interrupt while the device closes: the device may still be open, so this fails too
+            res["teardown_crash"] = traceback.format_exc()
+            code = interrupts.record(res, e)
         except Exception:  # noqa: BLE001 - kept next to the run's own traceback; the result is still written
             res["teardown_crash"] = traceback.format_exc()
             code = 2
         finally:
+            restore_sigterm()
+            res["rounds_requested"], res["rounds_completed"] = len(a.caps), len(res["rounds"])
             why = compute_verdict(res)
             res["verdict"] = {"pass": not why, "reasons": why, "logits_cos_min": DECODE_LOGITS_COS_MIN}
             if code == 0 and why:

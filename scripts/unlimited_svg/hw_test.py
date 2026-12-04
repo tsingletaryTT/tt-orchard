@@ -13,7 +13,7 @@ layers_prefill, layers_decode, routes_prefill, routes_decode, logits_prefill, lo
 produced on this machine; it is loaded with weights_only=False because it holds tuples and a string.
 
 Result JSON: config, timing, per-layer cosine and relative error for prefill and for each decode step, router agreement,
-logits comparison, top-1 matches, and `verdict` with the thresholds used. Exit code 0 on pass, 1 on fail, 2 on a crash
+logits comparison, top-1 matches, and `verdict` with the thresholds used. Exit code 0 on pass, 1 on fail, 130 on Ctrl-C and 143 on SIGTERM (the result is written, marked `interrupted`, and fails), 2 on a crash
 (the traceback is also written to the JSON).
 """
 import argparse
@@ -27,6 +27,7 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import interrupts  # noqa: E402
 
 # Thresholds, chosen from the CPU mirror (docs/run-logs/2026-12-03-unlimited-svg-mirror.md in this PR): a bf16 mirror with its own
 # routing reaches per-layer cosine >= 0.9989 free-running and logits cosine 0.9996; routing near-ties flip for 1 to 5 percent
@@ -62,6 +63,8 @@ def compute_verdict(res, n_layers, full, decode_steps):
         why.append("the run crashed (see `crash` in the result)")
     if res.get("teardown_crash"):
         why.append("teardown failed (see `teardown_crash` in the result)")
+    if res.get("interrupted"):
+        why.append(f"the run was interrupted ({res.get('interrupted_by', 'unknown signal')}) before it finished")
     if type(decode_steps) is not int or decode_steps < 1:
         # no decode loop means no decode check: matching prefill alone must not count as a pass
         why.append(f"decode steps must be a whole number of at least 1, got {decode_steps!r}: decode was not checked")
@@ -144,6 +147,7 @@ def main():
     res = {"config": vars(a), "prefill": {}, "decode": {}}
     dev = None
     code = 2                                   # replaced when the run reaches a verdict
+    restore_sigterm = interrupts.terminate_as_interrupt()      # SIGTERM becomes an interrupt, so the result is written
     try:
         import ttnn
         import ttnn_port as P
@@ -196,6 +200,9 @@ def main():
                                                                            "decode_logits_cos_min": DECODE_LOGITS_COS_MIN,
                                                                            "decode_layer_cos_min": DECODE_LAYER_COS_MIN}}
         code = 0 if not why else 1
+    except KeyboardInterrupt as e:  # Ctrl-C or SIGTERM: what was compared so far is kept, the run is marked failed
+        code = interrupts.record(res, e)
+        res["verdict"] = {"pass": False, "reasons": [f"interrupted ({res['interrupted_by']})"]}
     except Exception:  # noqa: BLE001 - the traceback goes into the result file
         res["crash"] = traceback.format_exc()
         res["verdict"] = {"pass": False, "reasons": ["crash"]}
@@ -205,9 +212,13 @@ def main():
             if dev is not None:
                 import ttnn
                 ttnn.close_device(dev)
+        except KeyboardInterrupt as e:  # an interrupt while the device closes: the device may still be open, so this fails too
+            add_teardown_error(res, code, traceback.format_exc())
+            code = interrupts.record(res, e)
         except Exception:  # noqa: BLE001 - kept next to the run's own traceback; the result is still written
             code = add_teardown_error(res, code, traceback.format_exc())
         finally:
+            restore_sigterm()
             Path(a.out).write_text(json.dumps(res, indent=1))
     print(json.dumps(res["verdict"]), flush=True)
     sys.exit(code)
