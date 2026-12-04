@@ -54,9 +54,14 @@ def _finite(m):
 def compute_verdict(res, n_layers, full, decode_steps):
     """The reasons a result fails (empty list: pass). Works on the result dict alone, so a saved result can be re-judged offline.
     A comparison with a non-finite metric fails (NaN < threshold is false, so a plain threshold test would pass it). Every expected
-    prefill layer and every expected decode step and layer must be present, and every recorded prefill layer is held to LAYER_COS_MIN and every
+    prefill layer and every expected decode step and layer must be present, a recorded `crash` or `teardown_crash` fails, and every recorded prefill layer is held to LAYER_COS_MIN and every
     recorded decode layer to DECODE_LAYER_COS_MIN, in partial runs (--layers N) too."""
     why = []
+    # A saved result records its own failures. A crash or a failed teardown always fails the verdict, however clean the comparisons look.
+    if res.get("crash"):
+        why.append("the run crashed (see `crash` in the result)")
+    if res.get("teardown_crash"):
+        why.append("teardown failed (see `teardown_crash` in the result)")
     if type(decode_steps) is not int or decode_steps < 1:
         # no decode loop means no decode check: matching prefill alone must not count as a pass
         why.append(f"decode steps must be a whole number of at least 1, got {decode_steps!r}: decode was not checked")

@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("torch")                  # hw_test imports torch, which is not a project dependency: skip this file without it, do not fail collection
+
 HERE = Path(__file__).resolve().parent.parent / "scripts" / "unlimited_svg"
 sys.path.insert(0, str(HERE))
 import hw_test  # noqa: E402
@@ -198,3 +200,19 @@ def test_a_failing_close_after_a_passing_run_makes_it_a_failure():
     code = hw_test.add_teardown_error(res, 0, "Traceback ... close failed")
     assert code == 2 and res["verdict"]["pass"] is False and res["teardown_crash"].endswith("close failed")
     assert res["verdict"]["reasons"] == ["teardown failed"]
+
+
+# ---- a saved result that records a crash or a failed teardown must fail when it is judged again offline ----------------------------------
+@pytest.mark.parametrize("key", ["teardown_crash", "crash"])
+def test_a_saved_result_that_records_a_crash_or_failed_teardown_fails_offline(key):
+    saved = result(2)                                              # every comparison is clean
+    assert why(saved, 2) == []
+    saved[key] = "Traceback (most recent call last): ..."
+    reasons = why(saved, 2)
+    assert reasons and any("teardown" in x or "crash" in x for x in reasons), reasons
+
+
+def test_the_same_holds_after_a_json_round_trip_and_for_the_full_check():
+    import json
+    saved = json.loads(json.dumps({**result(12, full=True), "teardown_crash": "Traceback ..."}))
+    assert hw_test.compute_verdict(saved, 12, True, 2) != []
