@@ -348,6 +348,87 @@ def test_the_first_stream_event_carries_the_notes_like_a_plain_reply(server):
     assert "notes" not in sse_events(raw)[0]                                      # no notes, no key
 
 
+# ---- the request body is gathered without copying it again for every chunk -------------------------------------------------------
+
+class _CountedBytes(bytes):
+    """A chunk that notices when it is added to another bytes object (`body += chunk` copies the whole buffer each time)."""
+    adds = []
+
+    def __radd__(self, other):
+        _CountedBytes.adds.append(len(other))
+        return bytes.__add__(other, bytes(self))
+
+    def __add__(self, other):
+        _CountedBytes.adds.append(len(self))
+        return bytes.__add__(bytes(self), other)
+
+
+def _read(chunks, limit):
+    inbox = [{"type": "http.request", "body": c, "more_body": i < len(chunks) - 1} for i, c in enumerate(chunks)]
+
+    async def receive():
+        return inbox.pop(0)
+
+    return asyncio.run(S._read_body(receive, limit))
+
+
+def test_the_body_is_not_built_by_repeated_concatenation():
+    """Copilot, PR 913, round 2: `body += chunk` copies everything read so far for each chunk, so a body of n chunks costs n squared."""
+    _CountedBytes.adds.clear()
+    chunks = [_CountedBytes(bytes([65 + i % 26]) * 100) for i in range(300)]
+    body, why = _read(chunks, 1 << 20)
+    assert why is None and body == b"".join(bytes(c) for c in chunks) and type(body) is bytes
+    assert _CountedBytes.adds == []
+
+
+def test_the_body_cap_is_still_checked_for_every_chunk():
+    chunks = [b"x" * 100] * 50
+    body, why = _read(chunks, 1000)
+    assert body is None and why == "too large"
+    seen = []
+
+    async def receive():                        # counts how many chunks are taken from the client before the refusal
+        seen.append(1)
+        return {"type": "http.request", "body": b"x" * 100, "more_body": True}
+
+    assert asyncio.run(S._read_body(receive, 1000)) == (None, "too large") and len(seen) == 11
+    assert _read([b"x" * 500, b"y" * 500], 1000) == (b"x" * 500 + b"y" * 500, None)             # exactly at the cap is accepted
+    assert _read([b""], 10) == (None, "empty") and _read([b"ab", b"", b"cd"], 10) == (b"abcd", None)
+
+
+# ---- streaming: the generated token ids ---------------------------------------------------------------------------------------------
+
+def test_a_stream_carries_the_token_ids_in_its_chunks_when_asked(server):
+    """The request field `return_token_ids` is accepted for a plain reply and for a stream; the ids of the stream add up to the plain reply's."""
+    s, _, plain = chat(ask(return_token_ids=True))
+    want = plain["choices"][0]["token_ids"]
+    assert not [k for k in plain["timings"] if k.startswith("_")]                       # the live id list is not part of the reply
+    s2, _, raw = drive("POST", "/v1/chat/completions", ask(stream=True, return_token_ids=True))
+    ev = sse_events(raw)
+    got = [i for e in ev for ch in e["choices"] for i in ch.get("token_ids", [])]
+    assert s == s2 == 200 and got == want == server.tok.encode(server.svg).ids
+    content = [e for e in ev if e["choices"] and e["choices"][0]["delta"].get("content")]
+    assert content and all(e["choices"][0]["token_ids"] for e in content)                  # a chunk with text names the tokens behind it
+    assert "token_ids" in ev[-1]["choices"][0] and ev[-1]["choices"][0]["finish_reason"] == "stop"
+    assert "token_ids" not in ev[0]["choices"][0]                                          # the role chunk has no tokens
+
+
+def test_stream_token_ids_cover_tokens_that_gave_no_text_yet(server):
+    text = "<svg>\u20ac</svg>"                                               # the euro sign is three byte tokens and gives text only after the third
+    server.dec.ids = server.tok.encode(text).ids
+    s, _, raw = drive("POST", "/v1/chat/completions", ask(stream=True, return_token_ids=True))
+    ev = sse_events(raw)
+    assert [i for e in ev for ch in e["choices"] for i in ch.get("token_ids", [])] == server.dec.ids
+    assert "".join(e["choices"][0]["delta"].get("content", "") for e in ev if e["choices"]) == text
+
+
+def test_a_stream_has_no_token_ids_unless_asked(server):
+    s, _, raw = drive("POST", "/v1/chat/completions", ask(stream=True))
+    assert all("token_ids" not in ch for e in sse_events(raw) for ch in e["choices"])
+    s, _, raw = drive("POST", "/v1/chat/completions", ask(stream=True, return_token_ids=False))
+    assert all("token_ids" not in ch for e in sse_events(raw) for ch in e["choices"])
+
+
 # ---- the request validator --------------------------------------------------------------------------------------------------
 
 GOOD = data_url(png())

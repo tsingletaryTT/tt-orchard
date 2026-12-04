@@ -392,6 +392,7 @@ def generate(embeds, r, timings, cancelled=None):
     t1 = time.time()
     timings.update(prompt_tokens=n_prompt, prefill_s=t1 - t0, completion_tokens=0)
     pieces, ids, finish = _Pieces(tok), [], "length"
+    timings["_ids_live"] = ids                   # the list grows as tokens are chosen; a stream reads the new part with each piece
     for step in range(limit):
         if cancelled is not None and cancelled.is_set():
             return
@@ -469,15 +470,18 @@ async def _reply(send, code, obj, headers=()):
 
 async def _read_body(receive, limit):
     """The request body, or (None, reason). Stops reading once the body passes `limit`, so a large upload costs no more than `limit` bytes of memory."""
-    body = b""
+    chunks, size = [], 0                            # joined once at the end: `body += chunk` would copy everything read so far for every chunk
     while True:
         msg = await receive()
         if msg["type"] == "http.disconnect":
             return None, "disconnected"
-        body += msg.get("body", b"")
-        if len(body) > limit:
+        chunk = msg.get("body", b"")
+        size += len(chunk)
+        if size > limit:                            # checked per chunk, so an upload costs no more than the limit plus one chunk
             return None, "too large"
+        chunks.append(chunk)
         if not msg.get("more_body"):
+            body = b"".join(chunks)
             return (body, None) if body else (None, "empty")
 
 
@@ -499,6 +503,7 @@ def _complete(embeds, r, cid, created, cancelled=None):
     finally:
         LOCK.release()
     ids_out = timings.pop("_ids", None)
+    timings.pop("_ids_live", None)
     n_out = timings.get("completion_tokens", 0)
     choice = {"index": 0, "message": {"role": "assistant", "content": "".join(pieces)}, "finish_reason": finish}
     if r["return_token_ids"] and ids_out is not None:        # an extension for checking the port against a reference, as vLLM has one
@@ -518,14 +523,22 @@ def _stream_worker(embeds, r, cid, created, put, cancelled):
         # the first event carries the notes (what the server ignored), as a plain reply does
         put(sse({"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}, {"notes": r["notes"]} if r["notes"] else None))
         finish = "length"
+        sent = 0                                  # how many token ids went out already (with return_token_ids, each chunk names the tokens since the last one)
+
+        def new_ids():
+            nonlocal sent
+            live = timings.get("_ids_live") or []
+            out, sent = list(live[sent:]), len(live)
+            return {"token_ids": out} if r["return_token_ids"] else {}
+
         for piece, fin in gen:
             if cancelled.is_set():
                 sys.stderr.write("serve: the client left before the response was complete\n")
                 return
             if piece:
-                put(sse({"index": 0, "delta": {"content": piece}, "finish_reason": None}))
+                put(sse({"index": 0, "delta": {"content": piece}, "finish_reason": None, **new_ids()}))
             finish = fin or finish
-        last = sse({"index": 0, "delta": {}, "finish_reason": finish})
+        last = sse({"index": 0, "delta": {}, "finish_reason": finish, **new_ids()})
         if r["include_usage"]:                    # stream_options.include_usage: one more chunk with no choices, then [DONE] (the OpenAI form)
             n_prompt, n_out = timings.get("prompt_tokens", int(embeds.shape[0])), timings.get("completion_tokens", 0)
             last += sse(None, {"usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out}})

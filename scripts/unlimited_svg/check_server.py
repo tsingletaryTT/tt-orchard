@@ -28,6 +28,36 @@ sys.path.insert(0, str(HERE.parents[1] / "pkgsrc" / "runtime"))
 sys.path.insert(0, str(HERE.parents[1] / "pkgsrc" / "server"))
 
 
+class ServerThread:
+    """Runs a `uvicorn.Server` in a thread and waits for it to come up. A thread that dies while starting (a port in use, an import error)
+    fails the wait at once with that error, and a server that never starts fails after `timeout` seconds, so the check cannot hang."""
+
+    def __init__(self, server):
+        self.server, self.error = server, None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        try:
+            self.server.run()
+        except BaseException as exc:  # noqa: BLE001  uvicorn calls sys.exit(1) when it cannot bind, which is a SystemExit
+            self.error = exc
+
+    def start(self, timeout: float = 120.0, poll: float = 0.05) -> None:
+        self.thread.start()
+        deadline = time.monotonic() + timeout
+        while not self.server.started:
+            if not self.thread.is_alive():
+                why = f"{type(self.error).__name__}: {self.error}" if self.error is not None else "it returned without an error"
+                raise RuntimeError(f"the server thread exited before it started ({why})") from self.error
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"the server did not start within {timeout} s")
+            time.sleep(poll)
+
+    def stop(self, timeout: float = 10.0) -> None:
+        self.server.should_exit = True
+        self.thread.join(timeout=timeout)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", required=True)
@@ -56,20 +86,19 @@ def main(argv=None) -> int:
     port = sock.getsockname()[1]
     sock.close()
     server = uvicorn.Server(uvicorn.Config(S.app, host="127.0.0.1", port=port, lifespan="off", log_level="warning"))
-    th = threading.Thread(target=server.run, daemon=True)
-    th.start()
-    while not server.started:
-        time.sleep(0.1)
+    st = ServerThread(server)
+    st.start()                                  # raises at once if the thread dies, or after the bound if the server never comes up
     raw = Path(a.image).read_bytes()
     body = json.dumps({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(raw).decode()}}]}],
                        "max_tokens": a.max_tokens, "return_token_ids": True}).encode()
     t = time.time()
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=7200) as r:
-        status, reply = r.status, json.loads(r.read())
+    try:
+        with urllib.request.urlopen(req, timeout=7200) as r:
+            status, reply = r.status, json.loads(r.read())
+    finally:
+        st.stop()
     wall = time.time() - t
-    server.should_exit = True
-    th.join(timeout=10)
     ids = reply["choices"][0]["token_ids"]
     ref = cap["ids"]
     n = 0
