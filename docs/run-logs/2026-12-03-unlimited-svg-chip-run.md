@@ -41,3 +41,8 @@ It also fails a missing prefill layer, decode step or decode layer.
 
 Re-judging the saved chip results with the fixed verdict: `r1.json` (layers 1), `r2.json` (layers 2), the shapes, chart and icon full runs all still pass. Decode layers were recorded in every file.
 One threshold needed a decision. Holding decode layers to the prefill floor of 0.995 fails the shapes run (layer 9 at step 0 is 0.99495, layer 11 at step 0 is 0.99365, layer 11 at step 1 is 0.99262) although all 8 tokens match. A decode layer is a single 1,280-vector, so one routing flip moves it more than it moves a prefill layer, and the CPU fp32 mirror also reaches 0.9942 there. Decode layers therefore have their own floor, `DECODE_LAYER_COS_MIN` = 0.99, the same as the decode logits. A NaN or a cosine of -1 still fails.
+
+## Fixes after the second Copilot review
+- `--decode-steps` below 1 is refused before the device opens (with none, the decode loop and its checks do not run, so matching prefill alone had passed); `compute_verdict` also fails a count that is below 1 or not a whole number, so a saved result cannot be re-judged as a decode pass either. Fractional values were already refused by argument parsing.
+- A failure to close the device no longer loses the result: the teardown traceback is kept as `teardown_crash` next to the run's own `crash`, the verdict fails with the reason "teardown failed", the result is still written and the exit status is 2. A stale file at `--out` is removed at the start of the run, before the other arguments are checked, so an older pass cannot be mistaken for this run's result.
+- The teacher-forced mirror numbers for the chart, icon and flow images were added to `2026-12-03-unlimited-svg-mirror.md`.
