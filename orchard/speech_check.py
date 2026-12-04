@@ -31,6 +31,12 @@ What each check rests on:
 is a separator; an apostrophe at the start or end of a word is dropped; the words are compared by edit distance (a substitution, an insertion
 and a deletion cost one each) and the distance is divided by the number of words in the expected text. A reference with no words is refused.
 
+  repeat                with --repeat N (2 to 200), the first clip, or the first voice's whole-file request, is sent N more times. Each answer is judged by
+                        the rule above (word error for a clip, the WAV rules for speech and, with --asr-url, word error through that server). The check records each request's seconds and its start offset
+                        from the first request of the series, the median and the largest time. A request is a stall when it took over twice the median
+                        and more than STALL_MARGIN_SECONDS over it; stalls are recorded and do not fail the check. With --max-seconds S any request over
+                        S seconds fails it. This came from the Voxtral load run, where 7 of 50 requests took about 7 s longer for an unknown cause.
+
 Not checked, and printed as such: questions about audio through /v1/chat/completions, languages other than the clips' own, concurrency,
 long audio, and anything about speed. This command shows that a server answers correctly for the inputs it was given. It does not repeat the
 bundle's own accuracy tests.
@@ -46,6 +52,7 @@ import json
 import os
 import re
 import sys
+import time
 import unicodedata
 import wave
 from dataclasses import dataclass, field
@@ -60,6 +67,9 @@ DEFAULT_MAX_WER_SPEECH = 0.15        # text to speech through an ASR server: two
 SECONDS_PER_CHARACTER = (0.02, 0.4)
 DEFAULT_SAMPLE_RATE = 24000
 DEFAULT_TEXT = "The quick brown fox jumps over the lazy dog."
+REPEAT_RANGE = (2, 200)
+STALL_FACTOR = 2.0                   # a request is a stall when it took over this many times the median ...
+STALL_MARGIN_SECONDS = 2.0           # ... and more than this many seconds over it (a 0.3 s request that took 0.7 s is not worth a flag)
 SILENCE_PEAK = 300                   # of 32767; real speech peaks in the thousands
 NO_SUCH_VOICE = "no-such-voice-for-speech-check"
 JSON_LIMIT = 1 << 20
@@ -278,12 +288,72 @@ def _check_timeout(value):
     return float(value)       # finite: ok the comparison above keeps the value between 0 and 86400
 
 
+# ---- a series of the same request ---------------------------------------------------------------------------------------
+
+
+def _check_series_options(repeat, max_seconds) -> tuple[int | None, float | None]:
+    """(repeat, max_seconds) when both are acceptable. Refused: a repeat that is not a whole number in REPEAT_RANGE, a max_seconds that is not a
+    positive finite number, and a max_seconds with no repeat (nothing would be timed against it)."""
+    lo, hi = REPEAT_RANGE
+    if repeat is not None and (isinstance(repeat, bool) or not isinstance(repeat, int) or not lo <= repeat <= hi):
+        raise SpeechCheckError(f"--repeat must be a whole number from {lo} to {hi}")
+    if max_seconds is not None:
+        if isinstance(max_seconds, bool) or not isinstance(max_seconds, (int, float)) or not 0 < max_seconds < float("inf"):
+            raise SpeechCheckError("--max-seconds must be a positive finite number")
+        if repeat is None:
+            raise SpeechCheckError("--max-seconds needs --repeat N: the limit applies to each request of the series")
+    return repeat, max_seconds
+
+
+def _median(values) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def _stalls(seconds) -> list[int]:
+    """The 1-based numbers of the requests that took over STALL_FACTOR times the median and more than STALL_MARGIN_SECONDS over it. The median
+    includes the stalls themselves, so a series where most requests are slow flags nothing."""
+    if not seconds:
+        return []
+    med = _median(seconds)
+    return [i for i, s in enumerate(seconds, 1) if s > STALL_FACTOR * med and s - med > STALL_MARGIN_SECONDS]
+
+
+def _series(name: str, one, n: int, max_seconds) -> Result:
+    """Send the same request `n` times in turn. `one()` returns (answer was correct, a sentence when it was not, seconds). Fails when an answer is
+    wrong or a request took over `max_seconds`; stalls are recorded and do not fail it."""
+    start = time.monotonic()
+    seconds, offsets, problems = [], [], []
+    correct = 0                      # counted from each answer's own verdict, never from the text of a problem
+    for i in range(1, n + 1):
+        offsets.append(round(time.monotonic() - start, 3))
+        good, why, took = one()
+        seconds.append(round(took, 3))
+        if good:
+            correct += 1
+        if not good:
+            problems.append(f"request {i}: {why}")
+        elif max_seconds is not None and took > max_seconds:
+            problems.append(f"request {i} took {took:.2f} s, over --max-seconds {max_seconds:g}")
+    stalled = _stalls(seconds)
+    ok_count = correct
+    data = {"requests": n, "ok": ok_count, "seconds": seconds, "offsets": offsets, "median_seconds": round(_median(seconds), 3),
+            "max_seconds_seen": max(seconds), "max_seconds": max_seconds,
+            "stalls": [{"request": i, "seconds": seconds[i - 1], "offset": offsets[i - 1]} for i in stalled]}
+    detail = f"{n} requests, {ok_count} answered correctly, median {data['median_seconds']:.2f} s, largest {data['max_seconds_seen']:.2f} s"
+    if stalled:
+        detail += f"; stall at request {', '.join(map(str, stalled))} (over {STALL_FACTOR:g} times the median and {STALL_MARGIN_SECONDS:g} s more)"
+    if problems:
+        detail += ". " + "; ".join(problems[:3]) + (f"; and {len(problems) - 3} more" if len(problems) > 3 else "")
+    return Result(name, "fail" if problems else "pass", detail, data)
+
+
 # ---- speech to text -------------------------------------------------------------------------------------------------
 
 
 def _transcribe(host, port, content: bytes, filename: str, language, timeout) -> tuple[str | None, str, float]:
     """(transcript or None, a sentence when there is none, seconds). The sentence says what the server answered."""
-    import time
     fields = {"response_format": "json"}
     if language:
         fields["language"] = language
@@ -309,12 +379,13 @@ def _read_clip(path) -> bytes:
         raise SpeechCheckError(f"the clip {path} cannot be read: {exc}") from None
 
 
-def check_speech_to_text(base_url, clips, *, language=None, max_wer=None, timeout=600.0) -> list[Result]:
+def check_speech_to_text(base_url, clips, *, language=None, max_wer=None, timeout=600.0, repeat=None, max_seconds=None) -> list[Result]:
     """Run the speech-to-text checks against the server at `base_url`. `clips` is a list of (path, expected text). Everything that can be refused is
     refused before the first request: the address, the options, each clip's file and each expected text."""
     host, port = parse_base_url(base_url)
     max_wer = _check_max_wer(max_wer, DEFAULT_MAX_WER_TEXT)
     timeout = _check_timeout(timeout)
+    repeat, max_seconds = _check_series_options(repeat, max_seconds)
     if not clips:
         raise SpeechCheckError("give at least one clip with its expected text (--clip FILE --expect TEXT)")
     loaded = []
@@ -336,6 +407,17 @@ def check_speech_to_text(base_url, clips, *, language=None, max_wer=None, timeou
                   + ("" if ok else f". Expected {_clip(expected)!r}, answered {_clip(text)!r}"))
         results.append(Result(name, "pass" if ok else "fail", detail,
                               {"wer": rate, "errors": errors, "reference_words": n, "max_wer": max_wer, "seconds": round(took, 3), "text": _clip(text, 2000)}))
+
+    if repeat:
+        path, content, expected = loaded[0]
+
+        def one():
+            text, why, took = _transcribe(host, port, content, path.name, language, timeout)
+            if text is None:
+                return False, why, took
+            errors, n = wer(expected, text)
+            return errors / n <= max_wer, f"word error rate {errors / n:.2f} against the limit {max_wer:.2f}", took
+        results.append(_series(f"repeat transcribe {path.name}", one, repeat, max_seconds))
 
     def no_file():
         body, ctype = _multipart({"response_format": "json"}, None, None)
@@ -395,7 +477,7 @@ def _speech_request(host, port, payload: dict, timeout, limit=AUDIO_LIMIT):
 
 
 def check_text_to_speech(base_url, text, *, voices=(), stream=False, asr_url=None, max_wer=None, sample_rate=DEFAULT_SAMPLE_RATE, timeout=600.0,
-                         on_audio=None) -> list[Result]:
+                         on_audio=None, repeat=None, max_seconds=None) -> list[Result]:
     """Run the text-to-speech checks against the server at `base_url`. `asr_url`, when given, is a speech-to-text server that transcribes each answer.
     `on_audio(name, wav_bytes)`, when given, is called for each answer that passed the WAV checks, with the result's name (`speech` or `speech VOICE`);
     the speech route (orchard/speech_route.py) saves the audio there and scores it later on the host."""
@@ -403,6 +485,7 @@ def check_text_to_speech(base_url, text, *, voices=(), stream=False, asr_url=Non
     asr = parse_base_url(asr_url) if asr_url is not None else None
     max_wer = _check_max_wer(max_wer, DEFAULT_MAX_WER_SPEECH)
     timeout = _check_timeout(timeout)
+    repeat, max_seconds = _check_series_options(repeat, max_seconds)
     if on_audio is not None and not callable(on_audio):
         raise SpeechCheckError("on_audio must be a function of (name, wav bytes)")
     if not isinstance(text, str) or not words(text) or len(text) > TEXT_LIMIT:
@@ -416,20 +499,43 @@ def check_text_to_speech(base_url, text, *, voices=(), stream=False, asr_url=Non
     for voice in voices or [None]:
         name = "speech" if voice is None else f"speech {voice}"
         payload = {"input": text} | ({"voice": voice} if voice else {})
+        t0 = time.monotonic()
         try:
             status, headers, data = _speech_request(host, port, payload, timeout)
         except _Failed as exc:
             results.append(Result(name, "fail", f"POST /v1/audio/speech: {exc}"))
             continue
+        took = time.monotonic() - t0
         if status != 200:
             results.append(Result(name, "fail", f"POST /v1/audio/speech answered {status}", {"status": status}))
             continue
         ok, detail, got = _judge_wav(data, headers.get("content-type", ""), text, sample_rate)
+        got = dict(got, request_seconds=round(took, 3))
         results.append(Result(name, "pass" if ok else "fail", detail, got))
         if ok and on_audio is not None:
             on_audio(name, data)
         if asr is not None and ok:
             results.append(_transcribe_speech(asr, data, text, name, max_wer, timeout))
+    if repeat:
+        voice = voices[0] if voices else None
+        payload = {"input": text} | ({"voice": voice} if voice else {})
+
+        def one():
+            t = time.monotonic()
+            try:
+                status, headers, data = _speech_request(host, port, payload, timeout)
+            except _Failed as exc:
+                return False, f"POST /v1/audio/speech: {exc}", time.monotonic() - t
+            took = time.monotonic() - t
+            if status != 200:
+                return False, f"POST /v1/audio/speech answered {status}", took
+            good, why, _ = _judge_wav(data, headers.get("content-type", ""), text, sample_rate)
+            if good and asr is not None:
+                # The words of each repeated WAV are scored like the first one. The transcription time is not part of `took`.
+                heard = _transcribe_speech(asr, data, text, "series", max_wer, timeout)
+                good, why = heard.status == "pass", heard.detail
+            return good, why, took
+        results.append(_series("repeat speech" if voice is None else f"repeat speech {voice}", one, repeat, max_seconds))
     results.append(_expect_4xx("bad voice", "POST /v1/audio/speech with a voice the server cannot have",
                                lambda: _speech_request(host, port, {"input": text, "voice": NO_SUCH_VOICE}, timeout, JSON_LIMIT)[0]))
     results.append(_expect_4xx("missing input", "POST /v1/audio/speech without `input`",
@@ -487,6 +593,8 @@ def parser(add_help: bool = True) -> argparse.ArgumentParser:
     p.add_argument("--asr-url", help="text-to-speech: a speech-to-text server on this machine that transcribes the speech, so the words are compared too")
     p.add_argument("--sample-rate", type=int, default=DEFAULT_SAMPLE_RATE, help=f"text-to-speech: the sample rate expected (default {DEFAULT_SAMPLE_RATE})")
     p.add_argument("--max-wer", type=float, help=f"the largest word error rate that passes (default {DEFAULT_MAX_WER_TEXT} for speech-to-text, {DEFAULT_MAX_WER_SPEECH} for text-to-speech)")
+    p.add_argument("--repeat", type=int, metavar="N", help="send the first clip, or the first voice's request, N more times (2 to 200) and record each time and any stall")
+    p.add_argument("--max-seconds", type=float, metavar="S", help="with --repeat: fail when any request of the series takes longer than S seconds")
     p.add_argument("--timeout", type=float, default=600.0, help="seconds to wait for each answer (default 600; a first request after a start can be slow)")
     p.add_argument("--json", action="store_true", help="print JSON")
     return p
@@ -513,16 +621,19 @@ def run(args, out=None) -> int:
         if (why := _misused(args)) is not None:
             raise SpeechCheckError(why)
         if args.task == "speech-to-text":
-            results = check_speech_to_text(args.url, list(zip(args.clip, args.expect)), language=args.language, max_wer=args.max_wer, timeout=args.timeout)
+            results = check_speech_to_text(args.url, list(zip(args.clip, args.expect)), language=args.language, max_wer=args.max_wer, timeout=args.timeout,
+                                               repeat=args.repeat, max_seconds=args.max_seconds)
             default = DEFAULT_MAX_WER_TEXT
             not_checked = ["questions about audio through /v1/chat/completions", "languages other than the clips' own", "long audio, concurrency and speed"]
         else:
             results = check_text_to_speech(args.url, args.text, voices=args.voice, stream=args.stream, asr_url=args.asr_url, max_wer=args.max_wer,
-                                           sample_rate=args.sample_rate, timeout=args.timeout)
+                                           sample_rate=args.sample_rate, timeout=args.timeout, repeat=args.repeat, max_seconds=args.max_seconds)
             default = DEFAULT_MAX_WER_SPEECH
             not_checked = ["concurrency, long text and speed", "voices not asked for with --voice"]
             if not args.asr_url:
                 not_checked.insert(0, "what the speech says: the words are not checked without --asr-url")
+        if args.repeat:
+            not_checked.append("the cause of a slow request: a series records the times and cannot say why")
     except SpeechCheckError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -530,6 +641,8 @@ def run(args, out=None) -> int:
     rule = {"max_wer": args.max_wer if args.max_wer is not None else default, "wer": WER_RULE}
     if args.task == "text-to-speech":
         rule |= {"seconds_per_character": list(SECONDS_PER_CHARACTER), "sample_rate": args.sample_rate, "silence_peak": SILENCE_PEAK}
+    if args.repeat:
+        rule["stall"] = {"over_median_times": STALL_FACTOR, "over_median_seconds": STALL_MARGIN_SECONDS}
     if args.json:
         print(json.dumps({"task": args.task, "url": args.url, "passed": passed, "checks": [r.as_dict() for r in results], "rule": rule,
                           "not_checked": not_checked}, indent=2), file=out)
