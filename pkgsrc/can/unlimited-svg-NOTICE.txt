@@ -1,0 +1,14 @@
+unlimited-svg-blackhole
+
+Model: baidu/Unlimited-SVG (revision b639846504cd82058351bd2db65da17c4a848b6c), Copyright (c) Baidu, Inc., licensed under the MIT License.
+The model weights are not part of this package.
+
+The image encoder in extra_code/unlimited_svg_encoder.py re-states the SAM ViT-B and CLIP-L layers of the model repository's deepencoder.py (MIT).
+Those layers adapt the image encoder of Meta's segment-anything (Apache License 2.0) and the CLIP tower of DeepSeek-OCR (MIT). The re-statement
+reads only tensors from the safetensors file and runs no code that comes with the model repository.
+
+Port, server and tools in this package: Copyright 2026 Tenstorrent USA, Inc., licensed under the Apache License, Version 2.0 (see LICENSE).
+The decoder port in extra_code/unlimited_svg_port.py was written for this model and checked against Hugging Face CPU captures as described in the card.
+
+Licensed under the Apache License, Version 2.0; you may not use this package except in compliance with the License. Unless required by applicable
+law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.

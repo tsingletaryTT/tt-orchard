@@ -1,0 +1,666 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+"""The Unlimited-SVG ASGI front end (pkgsrc/server/unlimited_svg_asgi.py) against stand-ins. No chip, no real weights, no network.
+
+The decoder is a scripted stand-in (or, in the last test, the real port on the torch stand-in for ttnn, `scripts/unlimited_svg/fake_ttnn.py`), and
+the host encoder is a stub that records the image it was given. The image path is real: data URLs, base64, PIL, header checks and limits all run.
+What this does not show: that the real encoder and the chip decoder give the right SVG. `scripts/unlimited_svg/check_encoder.py` and the chip run do.
+"""
+import asyncio
+import base64
+import functools
+import importlib.util
+import io
+import json
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+PIL = pytest.importorskip("PIL")
+tokenizers = pytest.importorskip("tokenizers")
+from PIL import Image  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+SPEC = importlib.util.spec_from_file_location("unlimited_svg_asgi_under_test", ROOT / "pkgsrc" / "server" / "unlimited_svg_asgi.py")
+S = importlib.util.module_from_spec(SPEC)
+sys.modules["unlimited_svg_asgi_under_test"] = S
+SPEC.loader.exec_module(S)
+
+EOS = 300
+VOCAB = 301
+LIMITS = {"max_image_bytes": 1 << 20, "max_pixels": 4_000_000, "max_side": 5000, "max_tokens": 64}
+
+
+def byte_tokenizer():
+    """A byte-level tokenizer with one token per byte (ids 0 to 255), so that a multi-byte character spans several tokens."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    tok = Tokenizer(models.BPE({c: i for i, c in enumerate(sorted(alphabet))}, [], unk_token=None))
+    tok.pre_tokenizer, tok.decoder = pre_tokenizers.ByteLevel(add_prefix_space=False), decoders.ByteLevel()
+    return tok
+
+
+def png(size=(8, 6), mode="RGB", color=(200, 30, 30)):
+    buf = io.BytesIO()
+    Image.new(mode, size, color).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def data_url(raw, mime="image/png"):
+    return f"data:{mime};base64," + base64.b64encode(raw).decode()
+
+
+def message(url, text=None):
+    parts = ([{"type": "text", "text": text}] if text else []) + [{"type": "image_url", "image_url": {"url": url}}]
+    return [{"role": "user", "content": parts}]
+
+
+class Script:
+    """A decoder stand-in that emits a fixed list of token ids, then the end token. Records what it was asked."""
+
+    def __init__(self, ids, bad_logits_at=None):
+        self.ids, self.bad_at = list(ids), bad_logits_at
+        self.resets = self.prefills = 0
+        self.fed = []
+        self.prefill_shapes = []
+
+    def _logits(self, i):
+        x = torch.zeros(VOCAB)
+        x[self.ids[i] if i < len(self.ids) else EOS] = 5.0
+        if self.bad_at == i:
+            x[7] = float("nan")
+        return x
+
+    def reset(self):
+        self.resets += 1
+        self.fed = []
+
+    def prefill(self, embeds):
+        self.prefills += 1
+        self.prefill_shapes.append(tuple(embeds.shape))
+        return self._logits(0)
+
+    def decode(self, token):
+        self.fed.append(token)
+        return self._logits(len(self.fed))
+
+
+class StubEncoder:
+    def __init__(self, rows=1060, boom=False, delay=0.0):
+        self.rows, self.boom, self.delay, self.seen = rows, boom, delay, []
+
+    def embeds(self, image):
+        self.seen.append((image.size, image.mode))
+        if self.delay:
+            time.sleep(self.delay)
+        if self.boom:
+            raise RuntimeError("encoder exploded")
+        return torch.zeros(self.rows, 8, dtype=torch.bfloat16)
+
+
+@pytest.fixture()
+def server(monkeypatch):
+    tok = byte_tokenizer()
+    svg = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>'
+    dec = Script(tok.encode(svg).ids)
+    S.STATE.clear()
+    S.STATE.update(tok=tok, eos={EOS}, max_len=4096, limits=dict(LIMITS), encoder=StubEncoder(), decoder=dec)
+    assert S.LOCK.acquire(blocking=False)
+    S.LOCK.release()
+    yield type("Srv", (), {"tok": tok, "svg": svg, "dec": dec, "enc": S.STATE["encoder"]})
+    S.STATE.clear()
+    if not S.LOCK.acquire(blocking=False):
+        S.LOCK.release()
+        raise AssertionError("a test left the single request slot taken")
+    S.LOCK.release()
+
+
+def drive(method, path, body=None, *, chunks=None, disconnect_after=None, limit_wait=10):
+    """Call the ASGI app once. Returns (status, headers dict, body bytes). `chunks` sends the body in pieces. `disconnect_after` seconds later the client leaves."""
+    sent, inbox = [], asyncio.Queue()
+    consumed = {"bytes": 0}
+
+    async def receive():
+        msg = await inbox.get()
+        consumed["bytes"] += len(msg.get("body", b""))
+        return msg
+
+    async def send(msg):
+        sent.append(msg)
+
+    async def go():
+        raw = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
+        pieces = chunks if chunks is not None else [raw or b""]
+        for i, p in enumerate(pieces):
+            await inbox.put({"type": "http.request", "body": p, "more_body": i < len(pieces) - 1})
+        task = asyncio.ensure_future(S.app({"type": "http", "method": method, "path": path}, receive, send))
+        if disconnect_after is not None:
+            await asyncio.sleep(disconnect_after)
+            await inbox.put({"type": "http.disconnect"})
+        await asyncio.wait_for(task, timeout=limit_wait)
+
+    asyncio.run(go())
+    start = next((m for m in sent if m["type"] == "http.response.start"), None)
+    out = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    drive.consumed = consumed["bytes"]
+    return (start["status"] if start else None), ({k.decode(): v.decode() for k, v in start["headers"]} if start else {}), out
+
+
+def chat(srv_body, **kw):
+    status, headers, out = drive("POST", "/v1/chat/completions", srv_body, **kw)
+    return status, headers, (json.loads(out) if out.startswith(b"{") else out)
+
+
+def ask(url=None, text=None, **fields):
+    return {"messages": message(data_url(png()) if url is None else url, text), **fields}
+
+
+# ---- routes ----------------------------------------------------------------------------------------------------------------
+
+def test_health_models_and_unknown_routes(server):
+    s, _, b = drive("GET", "/health")
+    assert s == 200 and json.loads(b)["status"] == "ok" and json.loads(b)["context"] == 4096
+    s, _, b = drive("GET", "/v1/models")
+    assert s == 200 and json.loads(b)["data"][0]["id"] == "baidu/Unlimited-SVG"
+    assert drive("GET", "/nope")[0] == 404
+    assert drive("GET", "/v1/chat/completions")[0] == 404
+    assert drive("POST", "/v1/completions", b"{}")[0] == 404
+
+
+# ---- the happy path --------------------------------------------------------------------------------------------------------
+
+def test_an_image_gives_the_svg_text(server):
+    s, _, r = chat(ask(text="describe it", temperature=0.7, seed=3, return_token_ids=True))
+    assert s == 200
+    ch = r["choices"][0]
+    assert ch["message"] == {"role": "assistant", "content": server.svg} and ch["finish_reason"] == "stop"
+    assert ch["token_ids"] == server.tok.encode(server.svg).ids
+    assert r["usage"] == {"prompt_tokens": 1060, "completion_tokens": len(ch["token_ids"]), "total_tokens": 1060 + len(ch["token_ids"])}
+    assert any("greedy" in n for n in r["notes"]) and any("text" in n for n in r["notes"])
+    assert server.enc.seen == [((8, 6), "RGB")] and server.dec.resets == 1 and server.dec.prefills == 1
+    assert server.dec.prefill_shapes == [(1060, 8)]
+
+
+def test_the_reply_reports_the_time_the_host_took_to_prepare_the_image(server):
+    S.STATE["encoder"] = StubEncoder(delay=0.3)
+    s, _, r = chat(ask())
+    assert s == 200 and 0.3 <= r["timings"]["encode_s"] < 10 and r["timings"]["prefill_s"] >= 0
+
+
+def test_each_generated_token_is_fed_back_in_order(server):
+    ids = server.tok.encode(server.svg).ids
+    chat(ask())
+    assert server.dec.fed == ids              # the end token is chosen after the last feed, so every id goes back in once and in order
+
+
+def test_max_tokens_cuts_the_text_and_says_length_without_a_wasted_step(server):
+    ids = server.tok.encode(server.svg).ids
+    s, _, r = chat(ask(max_tokens=3, return_token_ids=True))
+    assert s == 200 and r["choices"][0]["finish_reason"] == "length" and r["choices"][0]["token_ids"] == ids[:3]
+    assert r["choices"][0]["message"]["content"] == server.svg[:3]
+    assert server.dec.fed == ids[:2]          # no decode call for a token that would not be used
+
+
+def test_the_context_limit_also_cuts_the_text(server):
+    S.STATE["max_len"] = 1062                 # 1060 prompt rows leave room for two tokens
+    s, _, r = chat(ask(return_token_ids=True))
+    assert s == 200 and r["choices"][0]["finish_reason"] == "length" and len(r["choices"][0]["token_ids"]) == 2
+
+
+def test_a_prompt_that_fills_the_context_is_a_400_and_nothing_runs(server):
+    S.STATE["max_len"] = 1060
+    s, _, r = chat(ask())
+    assert s == 400 and "context limit" in r["error"]["message"] and server.dec.prefills == 0
+
+
+def test_a_multibyte_character_split_across_tokens_is_never_cut_in_half(server):
+    text = "<svg><text>café € \U0001f600</text></svg>"
+    server.dec.ids = server.tok.encode(text).ids
+    s, _, r = chat(ask())
+    assert r["choices"][0]["message"]["content"] == text and "�" not in r["choices"][0]["message"]["content"]
+    status, _, raw = drive("POST", "/v1/chat/completions", ask(stream=True))
+    events = [json.loads(e[6:]) for e in raw.decode().split("\n\n") if e.startswith("data: {")]
+    pieces = [e["choices"][0]["delta"].get("content", "") for e in events]
+    assert status == 200 and "".join(pieces) == text and all("�" not in p for p in pieces)
+    assert len([p for p in pieces if p]) < len(server.dec.ids)                     # the bytes of one character were joined into one piece
+
+
+def test_the_stream_has_a_role_chunk_content_chunks_a_finish_chunk_and_done(server):
+    s, h, raw = drive("POST", "/v1/chat/completions", ask(stream=True))
+    assert s == 200 and h["content-type"] == "text/event-stream"
+    text = raw.decode()
+    assert text.endswith("data: [DONE]\n\n")
+    events = [json.loads(e[6:]) for e in text.split("\n\n") if e.startswith("data: {")]
+    assert events[0]["choices"][0]["delta"] == {"role": "assistant"}
+    assert "".join(e["choices"][0]["delta"].get("content", "") for e in events) == server.svg
+    assert events[-1]["choices"][0] == {"index": 0, "delta": {}, "finish_reason": "stop"}
+
+
+# ---- the request validator --------------------------------------------------------------------------------------------------
+
+GOOD = data_url(png())
+
+
+@pytest.mark.parametrize("body", [
+    b"not json", b"[]", b"null", b'{"messages": 5}', json.dumps({"messages": []}).encode(),
+    {"messages": [{"role": "user", "content": "text only"}]},
+    {"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}]}]},
+    {"messages": message(GOOD) + message(GOOD)},                                                    # two images
+    {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": GOOD}}] * 2}]},
+    {"messages": [{"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": GOOD}}]}]},
+    {"messages": [{"role": "system", "content": [{"type": "image_url", "image_url": {"url": GOOD}}]}]},
+    {"messages": [{"role": "tool", "content": "x"}]},
+    {"messages": ["x"]}, {"messages": [{"role": "user"}]}, {"messages": [{"role": "user", "content": 5}]},
+    {"messages": [{"role": "user", "content": [5]}]},
+    {"messages": [{"role": "user", "content": [{"type": "video_url"}]}]},
+    {"messages": [{"role": "user", "content": [{"type": "image_url"}]}]},
+    {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": 5}}]}]},
+    {"messages": [{"role": "user", "content": [{"type": "text", "text": 5}]}]},
+    {"messages": message(GOOD), "tools": []}, {"messages": message(GOOD), "n": 2}, {"messages": message(GOOD), "n": True},
+    {"messages": message(GOOD), "logprobs": True}, {"messages": message(GOOD), "stop": "x"}, {"messages": message(GOOD), "response_format": {}},
+    {"messages": message(GOOD), "stream": "yes"}, {"messages": message(GOOD), "return_token_ids": 1}, {"messages": message(GOOD), "stream_options": []},
+    {"messages": message(GOOD), "model": 5},
+    {"messages": message(GOOD), "temperature": -1}, {"messages": message(GOOD), "temperature": True}, {"messages": message(GOOD), "temperature": "0"},
+    {"messages": message(GOOD), "top_p": 0}, {"messages": message(GOOD), "top_p": 1.5}, {"messages": message(GOOD), "seed": 1.5},
+    {"messages": message(GOOD), "seed": True},
+    {"messages": message(GOOD), "max_tokens": 0}, {"messages": message(GOOD), "max_tokens": -1}, {"messages": message(GOOD), "max_tokens": True},
+    {"messages": message(GOOD), "max_tokens": 10 ** 20}, {"messages": message(GOOD), "max_tokens": "5"}, {"messages": message(GOOD), "max_tokens": 32769},
+    {"messages": message(GOOD), "max_tokens": 1.0}, {"messages": message(GOOD), "max_completion_tokens": 0},
+    {"messages": message(GOOD), "max_tokens": None}, {"messages": message(GOOD), "max_tokens": [5]}, {"messages": message(GOOD), "max_tokens": {}},
+    {"messages": message(GOOD), "max_tokens": float("nan")}, {"messages": message(GOOD), "max_tokens": 10 ** 400},
+    {"messages": message(GOOD), "temperature": float("nan")}, {"messages": message(GOOD), "temperature": float("inf")}, {"messages": message(GOOD), "temperature": 10 ** 400},
+    {"messages": message(GOOD), "top_p": float("nan")}, {"messages": message(GOOD), "temperature": []}, {"messages": message(GOOD), "temperature": {}},
+    {"messages": message(GOOD), "n": 10 ** 400}, {"messages": message(GOOD), "n": None}, {"messages": message(GOOD), "n": [1]},
+    {"messages": message(GOOD), "model": None}, {"messages": message(GOOD), "stream": None}, {"messages": message(GOOD), "return_token_ids": None},
+    {"messages": [{"role": None, "content": "x"}]}, {"messages": [{"role": ["user"], "content": "x"}]}, {"messages": [{"role": "user", "content": None}]},
+    {"messages": [{"role": "user", "content": [{"type": None}]}]}, {"messages": [{"role": "user", "content": [{"type": ["image_url"]}]}]},
+    {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": None}]}]}, {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": []}]}]},
+    {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": None}}]}]},
+    {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": ["data:image/png;base64,QUFB"]}}]}]},
+    {"messages": message("data:image/png;base64,QUFB\x00")}, {"messages": message("\x00data:image/png;base64,QUFB")}, {"messages": message("data:image/png;charset=utf-8;base64,QUFB")},
+    {"messages": message("data:image/png;base64,QUFB\nQUFB")}, {"messages": message(GOOD + " ")},
+    {"messages": [{"role": "user", "content": [{"type": "text", "text": "x\x00"}]}]},
+], ids=lambda b: (b if isinstance(b, bytes) else json.dumps(b)[:60]).__str__()[:60])
+def test_a_request_the_server_cannot_honour_is_a_400_and_the_model_is_untouched(server, body):
+    s, _, r = chat(body)
+    assert s == 400 and "error" in r and r["error"]["message"].startswith("bad request")
+    assert server.dec.prefills == 0 and server.enc.seen == []
+
+
+@pytest.mark.parametrize("url,why", [
+    ("http://example.com/cat.png", "does not fetch"), ("https://example.com/cat.png", "does not fetch"), ("file:///etc/passwd", "does not fetch"),
+    ("ftp://example.com/x", "does not fetch"), ("/home/x/cat.png", "does not fetch"), ("", "does not fetch"),
+    ("data:image/png;base64", "look like"), ("data:image/png,AAAA", "look like"), ("data:text/plain;base64,QUFB", "not accepted"),
+    ("data:image/svg+xml;base64,QUFB", "not accepted"), ("data:image/tiff;base64,QUFB", "not accepted"),
+    ("data:image/png;base64,!!!!", "base64"), ("data:image/png;base64,QUFB=QUFB", "base64"), ("data:image/png;base64,", "empty"),
+    ("data:image/png;base64,QUFB", "could not be read"),                                   # valid base64, not an image
+    ("DATA:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\0" * 20).decode(), "could not be"),     # a PNG signature and nothing else
+    (data_url(png(), "image/jpeg"), "says JPEG but the image is PNG"),
+])
+def test_a_bad_image_url_is_a_400_with_a_reason(server, url, why):
+    s, _, r = chat(ask(url))
+    assert s == 400 and why in r["error"]["message"], r
+    assert server.dec.prefills == 0 and server.enc.seen == []
+
+
+def test_the_server_never_opens_a_network_connection(server, monkeypatch):
+    def refuse(*a, **k):
+        raise AssertionError("the server tried to use the network")
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    s, _, r = chat(ask("http://169.254.169.254/latest/meta-data/"))
+    assert s == 400 and "does not fetch" in r["error"]["message"]
+    s, _, r = chat(ask())
+    assert s == 200
+
+
+def test_a_truncated_or_corrupt_image_is_a_400(server):
+    buf = io.BytesIO()
+    Image.effect_noise((64, 64), 60).convert("RGB").save(buf, "PNG")
+    raw = buf.getvalue()
+    for blob in (raw[: len(raw) // 2], raw[:30], raw[: len(raw) * 9 // 10]):
+        s, _, r = chat(ask(data_url(blob)))
+        assert s == 400 and "image" in r["error"]["message"], r
+    assert server.dec.prefills == 0
+
+
+@pytest.mark.parametrize("size", [(10000, 10000), (20000, 20000)])
+def test_a_decompression_bomb_is_refused_from_its_header_before_a_pixel_is_decoded(server, monkeypatch, size):
+    """A one-bit PNG of 10,000 x 10,000 pixels is a few kilobytes on disk and 100 million pixels once decoded (PIL's own guard lets it through to our check;
+    it refuses 20,000 x 20,000 at open). Neither may reach `load()`."""
+    buf = io.BytesIO()
+    Image.new("1", size).save(buf, "PNG")
+    assert len(buf.getvalue()) < 200_000
+    url = data_url(buf.getvalue())
+    decoded = []
+    real_load = Image.Image.load
+    monkeypatch.setattr(Image.Image, "load", lambda self, *a, **k: (decoded.append(self.size), real_load(self, *a, **k))[1])
+    s, _, r = chat(ask(url))
+    assert s == 400 and ("pixels" in r["error"]["message"] or "longest side" in r["error"]["message"]), r
+    assert decoded == [] and server.enc.seen == []
+
+
+def test_an_image_just_over_the_pixel_limit_is_not_decoded_either(server, monkeypatch):
+    url = data_url(png((4001, 1001), "L", 3))                      # built before the spy, because saving an image loads it
+    decoded = []
+    real_load = Image.Image.load
+    monkeypatch.setattr(Image.Image, "load", lambda self, *a, **k: (decoded.append(self.size), real_load(self, *a, **k))[1])
+    s, _, r = chat(ask(url))
+    assert s == 400 and "pixels" in r["error"]["message"] and decoded == []
+
+
+@pytest.mark.parametrize("size,mode,key", [((4001, 1001), "L", "pixels"), ((1, 5001), "L", "longest side"), ((5001, 1), "L", "longest side"),
+                                           ((2001, 2000), "L", "pixels")])
+def test_the_pixel_and_side_limits_apply_at_the_stated_values(server, size, mode, key):
+    s, _, r = chat(ask(data_url(png(size, mode, 3))))
+    assert s == 400 and key in r["error"]["message"], r
+
+
+@pytest.mark.parametrize("size", [(2000, 2000), (5000, 1), (1, 1), (1, 5000)])
+def test_an_image_at_the_limit_is_accepted(server, size):
+    s, _, r = chat(ask(data_url(png(size, "L", 3))))
+    assert s == 200, r
+    assert server.enc.seen[-1][0] == size
+
+
+def test_the_byte_limit_is_checked_on_the_encoded_text_before_any_decoding(server, monkeypatch):
+    S.STATE["limits"]["max_image_bytes"] = 100
+    called = []
+    monkeypatch.setattr(S.base64, "b64decode", lambda *a, **k: called.append(1))
+    s, _, r = chat(ask("data:image/png;base64," + "A" * 4000))
+    assert s == 400 and "larger than 100 bytes" in r["error"]["message"] and called == []
+    monkeypatch.undo()
+    exact = png((2, 2))
+    S.STATE["limits"]["max_image_bytes"] = len(exact)
+    assert chat(ask(data_url(exact)))[0] == 200
+    S.STATE["limits"]["max_image_bytes"] = len(exact) - 1
+    s, _, r = chat(ask(data_url(exact)))
+    assert s == 400 and "larger than" in r["error"]["message"]
+    # One byte over, with a length that makes the encoded text look as if it fits: only the check on the decoded bytes can refuse it.
+    padded = exact + b"\0" * (-len(exact) % 3)                    # trailing bytes after the PNG's end marker; PIL ignores them
+    S.STATE["limits"]["max_image_bytes"] = len(padded) - 1
+    s, _, r = chat(ask(data_url(padded)))
+    assert s == 400 and f"the image is {len(padded)} bytes" in r["error"]["message"], r
+    S.STATE["limits"]["max_image_bytes"] = len(padded)
+    assert chat(ask(data_url(padded)))[0] == 200
+
+
+def test_pil_modes_and_formats_that_the_card_flow_handles_reach_the_encoder_as_opened(server):
+    for mode, color in (("RGBA", (1, 2, 3, 0)), ("LA", (5, 0)), ("P", 3), ("1", 1), ("CMYK", (1, 2, 3, 4))):
+        buf = io.BytesIO()
+        Image.new(mode, (9, 7), color).save(buf, "PNG" if mode != "CMYK" else "JPEG")
+        s, _, r = chat(ask(data_url(buf.getvalue(), "image/png" if mode != "CMYK" else "image/jpeg")))
+        assert s == 200, (mode, r)
+    gif, webp, bmp = io.BytesIO(), io.BytesIO(), io.BytesIO()
+    Image.new("P", (4, 4)).save(gif, "GIF")
+    Image.new("RGB", (4, 4)).save(webp, "WEBP")
+    Image.new("RGB", (4, 4)).save(bmp, "BMP")
+    for raw, mime in ((gif.getvalue(), "image/gif"), (webp.getvalue(), "image/webp"), (bmp.getvalue(), "image/bmp")):
+        assert chat(ask(data_url(raw, mime)))[0] == 200
+
+
+def test_a_body_over_the_limit_is_a_413_and_is_not_read_to_the_end(server):
+    S.STATE["limits"]["max_image_bytes"] = 3000
+    limit = S.max_body_bytes()
+    chunks = [b"x" * 10_000] * 50                                  # 500 kB offered; the limit is about 68 kB
+    s, _, r = drive("POST", "/v1/chat/completions", chunks=chunks)
+    assert s == 413 and drive.consumed <= limit + 10_000 and drive.consumed < 500_000
+    assert server.dec.prefills == 0
+
+
+def test_an_empty_body_is_a_400(server):
+    assert drive("POST", "/v1/chat/completions", b"")[0] == 400
+
+
+# ---- the single slot -----------------------------------------------------------------------------------------------------------
+
+def test_a_second_request_gets_503_with_retry_after_and_the_first_still_finishes(server):
+    S.STATE["encoder"].delay = 0.6
+    out = {}
+
+    def first():
+        out["a"] = chat(ask())
+
+    t = threading.Thread(target=first)
+    t.start()
+    time.sleep(0.25)
+    s, h, r = chat(ask())
+    t.join(timeout=20)
+    assert s == 503 and h["retry-after"] == "5" and out["a"][0] == 200
+    assert server.dec.prefills == 1
+
+
+def test_a_failing_encoder_gives_500_and_frees_the_slot(server):
+    S.STATE["encoder"] = StubEncoder(boom=True)
+    s, _, r = chat(ask())
+    assert s == 500 and "exploded" not in json.dumps(r) and server.dec.prefills == 0
+    S.STATE["encoder"] = StubEncoder()
+    assert chat(ask())[0] == 200
+
+
+def test_non_finite_logits_fail_the_request_and_free_the_slot(server):
+    server.dec.bad_at = 2
+    s, _, r = chat(ask())
+    assert s == 500 and r["error"]["message"] == "generation failed: RuntimeError"
+    server.dec.bad_at = None
+    assert chat(ask())[0] == 200
+
+
+def test_an_infinite_logit_is_refused_too(server):
+    class Inf(Script):
+        def _logits(self, i):
+            x = super()._logits(i)
+            x[3] = float("inf")
+            return x
+    S.STATE["decoder"] = Inf(server.dec.ids)
+    assert chat(ask())[0] == 500
+
+
+def test_a_client_that_leaves_while_the_model_generates_stops_it_and_frees_the_slot(server):
+    class Slow(Script):
+        def decode(self, token):
+            time.sleep(0.05)
+            return super().decode(token)
+    slow = Slow(server.tok.encode("<svg>" + "x" * 400 + "</svg>").ids)
+    S.STATE["decoder"] = slow
+    t0 = time.time()
+    drive("POST", "/v1/chat/completions", ask(), disconnect_after=0.4)
+    assert time.time() - t0 < 5 and len(slow.fed) < 200                       # about 20 s of work if nobody had cancelled
+    assert S.LOCK.acquire(blocking=False)
+    S.LOCK.release()
+
+
+def test_a_client_that_leaves_while_the_image_is_prepared_frees_the_slot(server):
+    S.STATE["encoder"] = StubEncoder(delay=0.8)
+    t0 = time.time()
+    drive("POST", "/v1/chat/completions", ask(), disconnect_after=0.2)
+    assert time.time() - t0 < 5 and server.dec.prefills == 0                  # it did not go on to decode for nobody
+    assert S.LOCK.acquire(blocking=False)
+    S.LOCK.release()
+
+
+def test_a_streaming_client_that_leaves_frees_the_slot(server):
+    class Slow(Script):
+        def decode(self, token):
+            time.sleep(0.05)
+            return super().decode(token)
+    S.STATE["decoder"] = Slow(server.tok.encode("<svg>" + "x" * 400 + "</svg>").ids)
+    t0 = time.time()
+    drive("POST", "/v1/chat/completions", ask(stream=True), disconnect_after=0.5)
+    assert time.time() - t0 < 5
+
+
+# ---- settings -------------------------------------------------------------------------------------------------------------------
+
+def test_settings_defaults_and_overrides():
+    a = S.settings({})
+    assert (a["max_len"], a["max_tokens"], a["max_image_bytes"], a["max_pixels"], a["max_side"]) == (8192, 4096, 16 << 20, 40_000_000, 12_000)
+    b = S.settings({"UNLIMITED_SVG_MAX_LEN": "4096", "UNLIMITED_SVG_MAX_PIXELS": "1000000", "UNLIMITED_SVG_MODEL_DIR": "/x"})
+    assert b["max_len"] == 4096 and b["max_pixels"] == 1_000_000 and b["model_dir"] == "/x" and b["max_tokens"] == 4096
+
+
+@pytest.mark.parametrize("name,value", [("UNLIMITED_SVG_MAX_LEN", "100"), ("UNLIMITED_SVG_MAX_LEN", "32769"), ("UNLIMITED_SVG_MAX_LEN", "8191"),
+                                        ("UNLIMITED_SVG_MAX_LEN", "abc"), ("UNLIMITED_SVG_MAX_LEN", "1e3"), ("UNLIMITED_SVG_MAX_LEN", str(10 ** 20)),
+                                        ("UNLIMITED_SVG_MAX_IMAGE_BYTES", "0"), ("UNLIMITED_SVG_MAX_IMAGE_BYTES", str((64 << 20) + 1)),
+                                        ("UNLIMITED_SVG_MAX_IMAGE_BYTES", "-5"), ("UNLIMITED_SVG_MAX_PIXELS", "100000001"), ("UNLIMITED_SVG_MAX_PIXELS", "0"),
+                                        ("UNLIMITED_SVG_MAX_SIDE", "30001"), ("UNLIMITED_SVG_MAX_SIDE", ""), ("UNLIMITED_SVG_MAX_TOKENS", "0"),
+                                        ("UNLIMITED_SVG_MAX_TOKENS", "9000")])
+def test_a_setting_outside_its_ceiling_is_refused_at_start(name, value):
+    if value == "":
+        assert S.settings({name: value})["max_side"] == 12_000                    # an empty value means "not set"
+        return
+    with pytest.raises(ValueError):
+        S.settings({name: value})
+
+
+def test_the_ceilings_themselves_are_accepted():
+    a = S.settings({"UNLIMITED_SVG_MAX_LEN": "32768", "UNLIMITED_SVG_MAX_IMAGE_BYTES": str(64 << 20), "UNLIMITED_SVG_MAX_PIXELS": "100000000",
+                    "UNLIMITED_SVG_MAX_SIDE": "30000", "UNLIMITED_SVG_MAX_TOKENS": "32768"})
+    assert a["max_len"] == 32768 and a["max_side"] == 30000
+
+
+# ---- start-up with the real port on the torch stand-in for ttnn ------------------------------------------------------------------------
+
+def test_start_up_wires_the_encoder_and_the_port_and_serves_a_request(tmp_path, monkeypatch):
+    """`startup` against a tiny checkpoint: the real `UnlimitedSVGPort` runs on `fake_ttnn`, the encoder is a stub. The server's greedy loop must
+    give the same tokens as driving the port by hand, which shows the reset, the prefill, the position and the token feedback are wired right."""
+    sys.path.insert(0, str(ROOT / "scripts" / "unlimited_svg"))
+    import fake_ttnn
+    import ttnn_port
+    from test_unlimited_svg_port import TINY
+    from safetensors.torch import save_file
+
+    for k, v in TINY.items():
+        if k != "NL":                                                    # the port's own default depth stays 12; the two-layer model is passed below
+            monkeypatch.setattr(ttnn_port, k, v)
+    fake_ttnn.install()
+    monkeypatch.setitem(sys.modules, "ttnn", sys.modules["ttnn"])
+    g = torch.Generator().manual_seed(0)
+    r = lambda *s, sc=0.08: (torch.randn(*s, generator=g) * sc).bfloat16()  # noqa: E731
+    H, I, M, SH = TINY["H"], TINY["DENSE_I"], TINY["MOE_I"], TINY["SHARED_I"]
+    W = {"model.embed_tokens.weight": r(TINY["VOCAB"], H, sc=0.5), "lm_head.weight": r(TINY["VOCAB"], H, sc=0.5), "model.norm.weight": 1 + r(H, sc=0.1)}
+    for i in range(2):                                                    # a dense layer and one MoE layer keep the stand-in quick
+        p = f"model.layers.{i}."
+        for n in "qkvo":
+            W[p + f"self_attn.{n}_proj.weight"] = r(H, H, sc=0.2 if n in "qk" else 0.08)
+        W[p + "input_layernorm.weight"], W[p + "post_attention_layernorm.weight"] = 1 + r(H, sc=0.1), 1 + r(H, sc=0.1)
+        if i == 0:
+            W[p + "mlp.gate_proj.weight"], W[p + "mlp.up_proj.weight"], W[p + "mlp.down_proj.weight"] = r(I, H), r(I, H), r(H, I)
+        else:
+            W[p + "mlp.gate.weight"] = r(TINY["NE"], H, sc=0.5)
+            for n, shp in (("gate", (SH, H)), ("up", (SH, H)), ("down", (H, SH))):
+                W[p + f"mlp.shared_experts.{n}_proj.weight"] = r(*shp)
+            for e in range(TINY["NE"]):
+                for n, shp in (("gate", (M, H)), ("up", (M, H)), ("down", (H, M))):
+                    W[p + f"mlp.experts.{e}.{n}_proj.weight"] = r(*shp)
+    mdir = tmp_path / "m"
+    mdir.mkdir()
+    save_file(W, str(mdir / "model-00001-of-000001.safetensors"))
+    byte_tokenizer().save(str(mdir / "tokenizer.json"))
+    (mdir / "config.json").write_text(json.dumps({"language_config": {"eos_token_id": 255}}))
+
+    class Enc:
+        @staticmethod
+        def load(weights, tokenizer):
+            assert weights.endswith("model-00001-of-000001.safetensors") and tokenizer.endswith("tokenizer.json")
+            return Enc()
+
+        def embeds(self, image):
+            return (torch.randn(37, H, generator=torch.Generator().manual_seed(4)) * 0.5).bfloat16()
+
+    monkeypatch.setattr(S, "_load_module", lambda name: types_ns(Encoder=Enc) if name == "unlimited_svg_encoder" else types_ns(UnlimitedSVGPort=functools.partial(ttnn_port.UnlimitedSVGPort, n_layers=2)))
+    S.STATE.clear()
+    a = S.settings({"UNLIMITED_SVG_MODEL_DIR": str(mdir)})
+    a["max_len"] = 128                                                    # settings() refuses a context this small; the tiny port needs it
+    a["max_tokens"] = 4
+    close = S.startup(a)
+    try:
+        assert S.STATE["eos"] == {255} and S.STATE["max_len"] == 128 and S.STATE["limits"]["max_pixels"] == 40_000_000
+        s, _, resp = chat(ask(max_tokens=4, return_token_ids=True), limit_wait=600)
+        assert s == 200, resp
+        got = resp["choices"][0]["token_ids"]
+        ref = ttnn_port.UnlimitedSVGPort(fake_ttnn.FakeDevice(), str(mdir / "model-00001-of-000001.safetensors"), max_len=128, n_layers=2, log=lambda *x: None)
+        lg, want = ref.prefill(Enc().embeds(None)), []
+        for _ in range(4):
+            t = int(lg.argmax())
+            if t == 255:
+                break
+            want.append(t)
+            lg = ref.decode(t)
+        assert got[:len(want)] == want and len(got) >= 1
+        s2, _, again = chat(ask(max_tokens=4, return_token_ids=True), limit_wait=600)
+        assert again["choices"][0]["token_ids"] == got                                     # a second request starts from a clean position
+    finally:
+        close()
+
+
+def test_a_port_that_fails_to_load_closes_the_device_and_the_error_reaches_the_caller(tmp_path, monkeypatch):
+    import types
+    mdir = tmp_path / "m"
+    mdir.mkdir()
+    (mdir / "model-00001-of-000001.safetensors").write_bytes(b"")
+    byte_tokenizer().save(str(mdir / "tokenizer.json"))
+    (mdir / "config.json").write_text(json.dumps({"language_config": {"eos_token_id": 1}}))
+    closed = []
+    fake = types.ModuleType("ttnn")
+    fake.open_device = lambda device_id=0: "dev"
+    fake.close_device = lambda dev: closed.append(dev)
+    monkeypatch.setitem(sys.modules, "ttnn", fake)
+
+    class Enc:
+        @staticmethod
+        def load(*a):
+            return "encoder"
+
+    def boom(*a, **k):
+        raise RuntimeError("weights did not fit")
+    monkeypatch.setattr(S, "_load_module", lambda name: types_ns(Encoder=Enc) if name == "unlimited_svg_encoder" else types_ns(UnlimitedSVGPort=boom))
+    S.STATE.clear()
+    a = S.settings({"UNLIMITED_SVG_MODEL_DIR": str(mdir)})
+    with pytest.raises(RuntimeError, match="did not fit"):
+        S.startup(a)
+    assert closed == ["dev"]
+    S.STATE.clear()
+
+
+@pytest.mark.parametrize("env_rev,expect_rev", [(None, "b639846504cd82058351bd2db65da17c4a848b6c"), ("a" * 40, "a" * 40), ("", "b639846504cd82058351bd2db65da17c4a848b6c")])
+def test_the_download_is_pinned_and_fetches_no_python_files_from_the_repository(tmp_path, monkeypatch, env_rev, expect_rev):
+    import fnmatch
+    import types
+    seen = {}
+
+    def fake_download(repo, **kw):
+        seen.update(repo=repo, **kw)
+        raise KeyError("stop here")                                   # nothing after the download is under test
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=fake_download))
+    monkeypatch.delenv("HF_MODEL", raising=False)
+    monkeypatch.delenv("TT_MODEL_WEIGHTS_REVISION", raising=False)
+    if env_rev is not None:
+        monkeypatch.setenv("TT_MODEL_WEIGHTS_REVISION", env_rev)
+    with pytest.raises(KeyError):
+        S.startup(S.settings({}))
+    assert seen["repo"] == "baidu/Unlimited-SVG" and seen["revision"] == expect_rev
+    wanted = ["config.json", "tokenizer.json", "model-00001-of-000001.safetensors"]
+    unwanted = ["modeling_unlimitedsvg.py", "deepencoder.py", "configuration_deepseek_v2.py", "conversation.py", "assets/logo.png", "README.md", "model.pt", "x.bin"]
+    match = lambda f: any(fnmatch.fnmatch(f, pat) for pat in seen["allow_patterns"])  # noqa: E731
+    assert all(match(f) for f in wanted) and not any(match(f) for f in unwanted)
+
+
+def test_a_model_directory_without_exactly_one_checkpoint_is_refused_at_start(tmp_path):
+    for names in ((), ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")):
+        mdir = tmp_path / f"m{len(names)}"
+        mdir.mkdir()
+        for n in names:
+            (mdir / n).write_bytes(b"")
+        with pytest.raises(RuntimeError, match="expected one"):
+            S.startup(S.settings({"UNLIMITED_SVG_MODEL_DIR": str(mdir)}))
+
+
+def types_ns(**kw):
+    import types
+    return types.SimpleNamespace(**kw)

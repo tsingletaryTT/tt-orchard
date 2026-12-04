@@ -1,0 +1,664 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+"""The ASGI front end of the Unlimited-SVG package (baidu/Unlimited-SVG), for a v6 thin bundle of kind `tt-dit-server`.
+
+The model turns one image into SVG text. The image side (SAM, CLIP, projector) runs on the host in torch (`unlimited_svg_encoder.py`).
+The 12-layer decoder runs on one Blackhole chip (`unlimited_svg_port.py`). Both ship next to this file in `extra_code/`. The weights stay
+on the Hugging Face Hub: the app downloads the pinned revision on first start (`HF_MODEL` and `TT_MODEL_WEIGHTS_REVISION` are set by run.sh).
+
+    GET  /health               200 {"status": "ok", ...}
+    GET  /v1/models
+    POST /v1/chat/completions  messages (one image_url part, a data URL), max_tokens or max_completion_tokens, stream
+
+A request carries the image the way OpenAI vision requests do:
+
+    {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}]}], "max_tokens": 4096}
+
+The rules, each answered with a 400 and a sentence that says what to change:
+  * exactly one image part in the whole request, in a user message; its URL must be a `data:` URL holding a PNG, JPEG, WebP, GIF or BMP.
+    The server never fetches a URL, and it never runs code that came with the model repository (`infer()` passes model output to `eval()`);
+  * the image is limited in bytes, in pixels and in each side (see below), and its header is checked before any pixel is decoded;
+  * text parts are accepted and ignored (the model's prompt is fixed: `<image> SVG:`), as are system messages. The reply says so in `notes`;
+  * decoding is greedy. `temperature`, `top_p` and `seed` are checked and ignored, and the reply says so in `notes`;
+  * any field the server does not know is refused. Ignoring `tools`, `n` or `response_format` would answer a different question.
+
+The reply is the generated SVG text in `choices[0].message.content`. `finish_reason` is `stop` when the model ended the text itself and `length`
+when `max_tokens` or the context limit cut it; text cut at the limit is not valid SVG. One request runs at a time: a second one gets 503 with
+Retry-After at once. The work runs in a worker thread, so /health answers while a request generates. A client that leaves ends the request at the
+next token and frees the slot.
+
+Settings come from the environment (uvicorn passes no flags):
+
+    UNLIMITED_SVG_MODEL_DIR        a directory with config.json, model-*.safetensors and tokenizer.json (default: the pinned revision, downloaded)
+    UNLIMITED_SVG_MAX_LEN          context limit in tokens, prompt included (default 8192, at most 32768; a multiple of 128)
+    UNLIMITED_SVG_MAX_TOKENS       default `max_tokens` when a request gives none (default 4096)
+    UNLIMITED_SVG_MAX_IMAGE_BYTES  largest decoded image file (default 16 MiB, at most 64 MiB)
+    UNLIMITED_SVG_MAX_PIXELS       most pixels in the image, width times height (default 40,000,000, at most 100,000,000)
+    UNLIMITED_SVG_MAX_SIDE         longest side in pixels (default 12,000, at most 30,000)
+
+The device opens when the server starts (the ASGI lifespan) and closes when it stops.
+"""
+import asyncio
+import base64
+import binascii
+import importlib.util
+import json
+import os
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+MODEL_ID = "baidu/Unlimited-SVG"
+PINNED_REVISION = "b639846504cd82058351bd2db65da17c4a848b6c"      # used when run.sh has not set TT_MODEL_WEIGHTS_REVISION
+# Only the files the package reads are downloaded. The repository's Python files (modeling_*.py, deepencoder.py and the rest) are not fetched, so
+# nothing that could run them is on disk even by accident.
+DOWNLOAD_PATTERNS = ["config.json", "tokenizer.json", "model*.safetensors", "LICENSE"]
+EOS_FALLBACK = 1
+IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF", "BMP")
+MIME_TO_FORMAT = {"image/png": "PNG", "image/jpeg": "JPEG", "image/jpg": "JPEG", "image/webp": "WEBP", "image/gif": "GIF", "image/bmp": "BMP"}
+DATA_URL = re.compile(r"data:([a-z]+/[a-z0-9.+-]+);base64,", re.IGNORECASE)
+MAX_JSON_OVERHEAD = 64 * 1024     # room in the request body for everything except the image
+CLOSE_WAIT_S = 600.0              # shutdown waits this long for a running request before it closes the model anyway
+LOCK = threading.Lock()
+STATE = {}
+
+# Hard ceilings for the environment settings: a setting above one is refused at start-up, so a typo cannot open the server to a decompression bomb.
+CEIL = {"max_len": 32768, "max_image_bytes": 64 << 20, "max_pixels": 100_000_000, "max_side": 30_000}
+
+
+def _env_int(e, name, default, lo, hi):
+    raw = e.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        v = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a whole number, got {raw!r}") from None
+    if not lo <= v <= hi:
+        raise ValueError(f"{name} must be from {lo} to {hi}, got {v}")
+    return v
+
+
+def settings(environ=None):
+    e = os.environ if environ is None else environ
+    a = {"model_dir": e.get("UNLIMITED_SVG_MODEL_DIR") or None,
+         "max_len": _env_int(e, "UNLIMITED_SVG_MAX_LEN", 8192, 1280, CEIL["max_len"]),
+         "max_image_bytes": _env_int(e, "UNLIMITED_SVG_MAX_IMAGE_BYTES", 16 << 20, 1, CEIL["max_image_bytes"]),
+         "max_pixels": _env_int(e, "UNLIMITED_SVG_MAX_PIXELS", 40_000_000, 1, CEIL["max_pixels"]),
+         "max_side": _env_int(e, "UNLIMITED_SVG_MAX_SIDE", 12_000, 1, CEIL["max_side"])}
+    if a["max_len"] % 128:
+        raise ValueError("UNLIMITED_SVG_MAX_LEN must be a multiple of 128 (the decoder's attention key chunk)")
+    a["max_tokens"] = _env_int(e, "UNLIMITED_SVG_MAX_TOKENS", 4096, 1, a["max_len"])
+    return a
+
+
+class RequestError(ValueError):
+    """A request the server refuses. The message goes to the client, so it names the field and says what to change."""
+
+
+# The fields the server honours or knowingly ignores. Any other field is refused with a 400.
+ALLOWED_FIELDS = {"messages", "model", "max_tokens", "max_completion_tokens", "stream", "stream_options", "temperature", "top_p", "seed", "n",
+                  "return_token_ids"}
+IGNORED_SAMPLING = ("temperature", "top_p", "seed")
+
+
+def _limits():
+    """The image limits in force (the settings, or the defaults before start-up has run)."""
+    return STATE.get("limits") or settings({})
+
+
+def max_body_bytes(limits=None) -> int:
+    """The largest request body: a base64 image of the largest allowed size, plus room for the rest of the JSON."""
+    lim = limits or _limits()
+    return (lim["max_image_bytes"] + 2) // 3 * 4 + MAX_JSON_OVERHEAD
+
+
+def _image_part(part, where):
+    if not isinstance(part, dict):
+        raise RequestError(f"{where} must be an object")
+    kind = part.get("type")
+    if kind == "text":
+        if not isinstance(part.get("text"), str):
+            raise RequestError(f"{where}: a text part needs a string `text`")
+        return None
+    if kind != "image_url":
+        raise RequestError(f"{where}: part type must be 'text' or 'image_url', got {kind!r}"[:200])
+    iu = part.get("image_url")
+    url = iu.get("url") if isinstance(iu, dict) else iu if isinstance(iu, str) else None
+    if not isinstance(url, str):
+        raise RequestError(f"{where}: image_url needs a string `url` (or an object with one)")
+    return url
+
+
+def extract_image_url(messages) -> tuple[str, bool]:
+    """The one image URL in `messages`, and whether any text or system content was ignored. Raises RequestError for anything else."""
+    if not isinstance(messages, list) or not messages:
+        raise RequestError("messages must be a non-empty list")
+    urls, ignored = [], False
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict):
+            raise RequestError(f"messages[{i}] must be an object")
+        role, content = m.get("role"), m.get("content")
+        if role not in ("user", "system"):
+            raise RequestError(f"messages[{i}].role must be 'user' or 'system' (the model answers one image; it has no conversation)")
+        if isinstance(content, str):
+            parts = [{"type": "text", "text": content}]
+        elif isinstance(content, list):
+            parts = content
+        else:
+            raise RequestError(f"messages[{i}].content must be a string or a list of parts")
+        for j, p in enumerate(parts):
+            url = _image_part(p, f"messages[{i}].content[{j}]")
+            if url is None:
+                ignored = True
+                continue
+            if role != "user":
+                raise RequestError(f"messages[{i}]: an image must be in a user message")
+            urls.append(url)
+        if role == "system":
+            ignored = True
+    if len(urls) != 1:
+        raise RequestError(f"the request must hold exactly one image_url part, found {len(urls)}")
+    return urls[0], ignored
+
+
+def decode_data_url(url: str, max_bytes: int) -> tuple[bytes, str]:
+    """(image file bytes, PIL format name) from a `data:image/...;base64,` URL. Never fetches anything. The size is checked on the encoded text first,
+    so a large URL costs no decode."""
+    if not url.lower().startswith("data:"):
+        raise RequestError("image_url.url must be a data: URL with base64 content; the server does not fetch URLs")
+    m = DATA_URL.match(url)
+    if not m:
+        raise RequestError("image_url.url must look like data:image/png;base64,<data>")
+    fmt = MIME_TO_FORMAT.get(m.group(1).lower())
+    if fmt is None:
+        raise RequestError(f"the image type {m.group(1)!r} is not accepted; send PNG, JPEG, WebP, GIF or BMP")
+    b64 = url[m.end():]
+    if len(b64) * 3 // 4 > max_bytes + 2:
+        raise RequestError(f"the image is larger than {max_bytes} bytes")
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise RequestError("the image data is not valid base64") from None
+    if not raw:
+        raise RequestError("the image data is empty")
+    if len(raw) > max_bytes:
+        raise RequestError(f"the image is {len(raw)} bytes and the limit is {max_bytes}")
+    return raw, fmt
+
+
+def open_checked_image(raw: bytes, limits: dict, expect_format=None):
+    """Open image bytes with PIL. The header gives the size, which is checked against the limits before any pixel is decoded (a decompression
+    bomb is small on disk and huge in memory). Returns a fully decoded PIL image. Raises RequestError."""
+    import io
+    import warnings
+    from PIL import Image
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)       # the explicit size check below decides
+            im = Image.open(io.BytesIO(raw), formats=list(IMAGE_FORMATS))
+    except Image.DecompressionBombError:
+        raise RequestError(f"the image has more than {2 * Image.MAX_IMAGE_PIXELS} pixels (decompression bomb limit)") from None
+    except Exception:  # noqa: BLE001  PIL raises OSError, SyntaxError, ValueError, UnidentifiedImageError and others for a bad file
+        raise RequestError("the image could not be read as PNG, JPEG, WebP, GIF or BMP") from None
+    try:
+        if expect_format is not None and im.format != expect_format:
+            raise RequestError(f"the data URL says {expect_format} but the image is {im.format}")
+        w, h = im.size
+        if not (isinstance(w, int) and isinstance(h, int) and w >= 1 and h >= 1):
+            raise RequestError("the image has no size")
+        if w > limits["max_side"] or h > limits["max_side"]:
+            raise RequestError(f"the image is {w} by {h} pixels and the longest side may be {limits['max_side']}")
+        if w * h > limits["max_pixels"]:
+            raise RequestError(f"the image is {w * h} pixels and the limit is {limits['max_pixels']}")
+        try:
+            im.load()
+        except Exception:  # noqa: BLE001  a truncated or corrupt file
+            raise RequestError("the image could not be decoded (the file is damaged or cut short)") from None
+        return im
+    except BaseException:
+        im.close()
+        raise
+
+
+def parse_request(body: bytes, limits=None) -> dict:
+    """The checked fields of a chat request. Raises RequestError with a message for the client. The image is not decoded here, only located."""
+    lim = limits or _limits()
+    try:
+        obj = json.loads(body)
+    except ValueError as exc:
+        raise RequestError(f"the body is not JSON: {str(exc)[:100]}") from None
+    if not isinstance(obj, dict):
+        raise RequestError("the body must be a JSON object")
+    unknown = sorted(str(k) for k in obj if k not in ALLOWED_FIELDS)
+    if unknown:
+        raise RequestError(f"unsupported field(s): {', '.join(unknown[:5])}")
+    if "n" in obj and (isinstance(obj["n"], bool) or not isinstance(obj["n"], int) or obj["n"] != 1):
+        raise RequestError("n must be 1: the server returns one completion")
+    for flag in ("stream", "return_token_ids"):
+        if flag in obj and not isinstance(obj[flag], bool):
+            raise RequestError(f"{flag} must be true or false")
+    if "stream_options" in obj and not isinstance(obj["stream_options"], dict):
+        raise RequestError("stream_options must be an object")
+    if "model" in obj and not isinstance(obj["model"], str):
+        raise RequestError("model must be a string")
+    url, ignored = extract_image_url(obj.get("messages"))
+    mt = obj.get("max_completion_tokens", obj.get("max_tokens", lim.get("max_tokens", 4096)))
+    if not isinstance(mt, int) or isinstance(mt, bool) or not 1 <= mt <= CEIL["max_len"]:
+        raise RequestError(f"max_tokens must be a whole number from 1 to {CEIL['max_len']}")
+    sampling = [k for k in IGNORED_SAMPLING if obj.get(k) is not None]
+    t, p, s = obj.get("temperature"), obj.get("top_p"), obj.get("seed")
+    if t is not None and (isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 <= t <= 5):
+        raise RequestError("temperature must be a number from 0 to 5")
+    if p is not None and (isinstance(p, bool) or not isinstance(p, (int, float)) or not 0 < p <= 1):
+        raise RequestError("top_p must be a number above 0 and at most 1")
+    if s is not None and (isinstance(s, bool) or not isinstance(s, int)):
+        raise RequestError("seed must be a whole number")
+    notes = []
+    if ignored:
+        notes.append("text and system messages are ignored: the prompt is fixed (<image> SVG:)")
+    if sampling:
+        notes.append(f"decoding is greedy; {', '.join(sampling)} ignored")
+    return {"image_url": url, "max_tokens": mt, "stream": obj.get("stream", False), "return_token_ids": obj.get("return_token_ids", False),
+            "notes": notes}
+
+
+# ------------------------------------------------------------------------------------------------ the model side ------------
+def _load_module(name):
+    """`name` from this file's directory (a bundle's extra_code/) or from the repository (../runtime, or scripts/unlimited_svg for the port)."""
+    candidates = [HERE / f"{name}.py", HERE.parent / "runtime" / f"{name}.py"]
+    if name == "unlimited_svg_port":
+        candidates.append(HERE.parent.parent / "scripts" / "unlimited_svg" / "ttnn_port.py")
+    for f in candidates:
+        if f.is_file():
+            spec = importlib.util.spec_from_file_location(name, f)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+    raise RuntimeError(f"{name}.py was not found next to this file or in the repository")
+
+
+def startup(a):
+    """Download the weights if needed, read the tokenizer and config, build the host encoder, open the chip and load the decoder.
+    Returns a function that closes everything."""
+    if not a["model_dir"]:
+        from huggingface_hub import snapshot_download
+        a["model_dir"] = snapshot_download(os.environ.get("HF_MODEL") or MODEL_ID, revision=os.environ.get("TT_MODEL_WEIGHTS_REVISION") or PINNED_REVISION,
+                                           allow_patterns=DOWNLOAD_PATTERNS)
+    mdir = Path(a["model_dir"])
+    weights = sorted(mdir.glob("model*.safetensors"))
+    if len(weights) != 1:
+        raise RuntimeError(f"expected one model*.safetensors in the model directory, found {len(weights)}")
+    from tokenizers import Tokenizer
+    STATE["tok"] = Tokenizer.from_file(str(mdir / "tokenizer.json"))
+    cfg = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
+    eos = (cfg.get("language_config") or {}).get("eos_token_id", EOS_FALLBACK)
+    STATE["eos"] = {int(eos)} if isinstance(eos, int) else {int(x) for x in eos}
+    STATE["max_len"], STATE["limits"] = a["max_len"], {k: a[k] for k in ("max_image_bytes", "max_pixels", "max_side", "max_tokens")}
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = a["max_pixels"]                  # PIL's own guard as a second layer under the explicit header check
+    encoder_mod = _load_module("unlimited_svg_encoder")
+    t0 = time.time()
+    STATE["encoder"] = encoder_mod.Encoder.load(str(weights[0]), str(mdir / "tokenizer.json"))
+    enc_s = time.time() - t0
+    port_mod = _load_module("unlimited_svg_port")
+    import ttnn
+    dev = ttnn.open_device(device_id=0)
+    t0 = time.time()
+    try:
+        dec = port_mod.UnlimitedSVGPort(dev, str(weights[0]), max_len=a["max_len"], log=lambda *_: None)
+    except BaseException:
+        ttnn.close_device(dev)
+        raise
+    STATE["decoder"] = dec
+    print(json.dumps({"event": "ready", "model": MODEL_ID, "chips": 1, "mesh": "1x1", "max_len": a["max_len"], "encoder_load_seconds": round(enc_s, 1),
+                      "decoder_load_seconds": round(time.time() - t0, 1), "decoding": "greedy", "limits": STATE["limits"]}), flush=True)
+
+    def close():
+        ttnn.close_device(dev)
+    return close
+
+
+def prepare(r):
+    """The worker-thread part before decoding: decode the image under the limits, then run the host encoder. Returns the prefill embeddings.
+    Raises RequestError for a bad image (before any streamed byte is sent)."""
+    lim = _limits()
+    t0 = time.time()
+    raw, fmt = decode_data_url(r["image_url"], lim["max_image_bytes"])
+    im = open_checked_image(raw, lim, fmt)
+    try:
+        embeds = STATE["encoder"].embeds(im)
+    finally:
+        im.close()
+    r["encode_s"] = time.time() - t0                          # image decoding and the host encoder, reported in `timings`
+    return embeds
+
+
+def _finite_argmax(logits) -> int:
+    import torch
+    x = logits.reshape(-1).float()
+    if not bool(torch.isfinite(x).all()):
+        raise RuntimeError("the decoder returned non-finite logits")
+    return int(x.argmax())
+
+
+class _Pieces:
+    """Turns token ids into text pieces. A piece is emitted only when its bytes end on a character boundary (no trailing U+FFFD), so the pieces
+    joined equal the decode of all ids. Segments are decoded on their own, so the work per token does not grow with the length of the output."""
+
+    def __init__(self, tok):
+        self.tok, self.pending = tok, []
+
+    def add(self, token_id: int) -> str:
+        self.pending.append(token_id)
+        text = self.tok.decode(self.pending)
+        if text.endswith("\ufffd"):
+            return ""
+        self.pending = []
+        return text
+
+    def flush(self) -> str:
+        text = self.tok.decode(self.pending) if self.pending else ""
+        self.pending = []
+        return text
+
+
+def generate(embeds, r, timings, cancelled=None):
+    """Yield (text piece, finish reason or None). Fills `timings`. Stops on the end token, the token budget or the context limit. Greedy."""
+    dec, tok = STATE["decoder"], STATE["tok"]
+    n_prompt = int(embeds.shape[0])
+    limit = min(r["max_tokens"], STATE["max_len"] - n_prompt)
+    if limit < 1:
+        raise RequestError(f"the prompt is {n_prompt} tokens and the context limit is {STATE['max_len']}")
+    dec.reset()
+    t0 = time.time()
+    logits = dec.prefill(embeds)
+    t1 = time.time()
+    timings.update(prompt_tokens=n_prompt, prefill_s=t1 - t0, completion_tokens=0)
+    pieces, ids, finish = _Pieces(tok), [], "length"
+    for step in range(limit):
+        if cancelled is not None and cancelled.is_set():
+            return
+        nxt = _finite_argmax(logits)
+        if nxt in STATE["eos"]:
+            finish = "stop"
+            break
+        ids.append(nxt)
+        timings["completion_tokens"] = len(ids)
+        text = pieces.add(nxt)
+        if text:
+            yield text, None
+        if step + 1 < limit:
+            logits = dec.decode(nxt)
+    tail = pieces.flush()
+    if tail:
+        yield tail, None
+    t2 = time.time()
+    n = len(ids)
+    timings["decode_s"] = t2 - t1
+    timings["_ids"] = list(ids)
+    timings["decode_tok_s"] = (n - 1) / (t2 - t1) if n > 1 and t2 > t1 else None
+    yield "", finish
+
+
+# ------------------------------------------------------------------------------------------------ HTTP plumbing -------------
+def _set_done(future):
+    if not future.done():
+        future.set_result(None)
+
+
+def _run_in_thread(loop, fn, *args):
+    """Run fn(*args) in a worker thread. Returns (the result future, `done`). `done` resolves when the thread has finished, even if the task that
+    awaits the result future is cancelled: cancelling that future does not stop the thread, so cleanup waits on `done`."""
+    done = loop.create_future()
+
+    def call():
+        try:
+            return fn(*args)
+        finally:
+            try:
+                loop.call_soon_threadsafe(_set_done, done)
+            except RuntimeError:        # the loop is already closed
+                pass
+    return loop.run_in_executor(None, call), done
+
+
+async def _wait_done(done):
+    """Wait until the worker thread has finished, however many times this task is cancelled meanwhile. Returns True when a cancellation arrived."""
+    cancelled = False
+    while not done.done():
+        try:
+            await asyncio.shield(done)
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
+
+
+def _close_when_idle(close, timeout=None):
+    got = LOCK.acquire(timeout=CLOSE_WAIT_S if timeout is None else timeout)
+    try:
+        close()
+    finally:
+        if got:
+            LOCK.release()
+
+
+async def _reply(send, code, obj, headers=()):
+    body = json.dumps(obj).encode()
+    await send({"type": "http.response.start", "status": code,
+                "headers": [(k.lower().encode(), v.encode()) for k, v in (*headers, ("Content-Type", "application/json"),
+                                                                           ("Content-Length", str(len(body))))]})
+    await send({"type": "http.response.body", "body": body})
+
+
+async def _read_body(receive, limit):
+    """The request body, or (None, reason). Stops reading once the body passes `limit`, so a large upload costs no more than `limit` bytes of memory."""
+    body = b""
+    while True:
+        msg = await receive()
+        if msg["type"] == "http.disconnect":
+            return None, "disconnected"
+        body += msg.get("body", b"")
+        if len(body) > limit:
+            return None, "too large"
+        if not msg.get("more_body"):
+            return (body, None) if body else (None, "empty")
+
+
+def _obj(kind, cid, created, choice, extra=None):
+    return {"id": cid, "object": kind, "created": created, "model": MODEL_ID, "choices": [choice], **(extra or {})}
+
+
+def _round(timings):
+    return {k: (round(v, 4) if isinstance(v, float) else v) for k, v in timings.items()}
+
+
+def _complete(embeds, r, cid, created, cancelled=None):
+    """Non-streaming: generate everything, release the slot, return the reply object."""
+    timings, pieces, finish = {"encode_s": r.get("encode_s")}, [], "length"
+    try:
+        for piece, fin in generate(embeds, r, timings, cancelled):
+            pieces.append(piece)
+            finish = fin or finish
+    finally:
+        LOCK.release()
+    ids_out = timings.pop("_ids", None)
+    n_out = timings.get("completion_tokens", 0)
+    choice = {"index": 0, "message": {"role": "assistant", "content": "".join(pieces)}, "finish_reason": finish}
+    if r["return_token_ids"] and ids_out is not None:        # an extension for checking the port against a reference, as vLLM has one
+        choice["token_ids"] = ids_out
+    n_prompt = timings.get("prompt_tokens", int(embeds.shape[0]))
+    extra = {"usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out}, "timings": _round(timings)}
+    if r["notes"]:
+        extra["notes"] = r["notes"]
+    return _obj("chat.completion", cid, created, choice, extra)
+
+
+def _stream_worker(embeds, r, cid, created, put, cancelled):
+    sse = lambda ch: ("data: " + json.dumps(_obj("chat.completion.chunk", cid, created, ch)) + "\n\n").encode()  # noqa: E731
+    gen = generate(embeds, r, {}, cancelled)
+    try:
+        put(sse({"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}))
+        finish = "length"
+        for piece, fin in gen:
+            if cancelled.is_set():
+                sys.stderr.write("serve: the client left before the response was complete\n")
+                return
+            if piece:
+                put(sse({"index": 0, "delta": {"content": piece}, "finish_reason": None}))
+            finish = fin or finish
+        put(sse({"index": 0, "delta": {}, "finish_reason": finish}) + b"data: [DONE]\n\n")
+    except Exception as exc:  # noqa: BLE001  a failure on the chip must reach the log; the stream then ends without [DONE]
+        sys.stderr.write(f"serve: generation failed: {type(exc).__name__}: {exc}\n")
+    finally:
+        gen.close()
+        LOCK.release()
+        put(None)
+
+
+async def _prepare_in_thread(loop, receive, r):
+    """Run `prepare` in a worker thread while watching for a client that leaves. Returns (embeds or None, error message or None, client_left).
+    The slot is held by the caller and is released by the caller when this returns no embeds."""
+    left = []
+
+    async def watch():
+        while True:
+            if (await receive())["type"] == "http.disconnect":
+                left.append(True)
+                return
+
+    watcher = asyncio.ensure_future(watch())
+    worker, done = _run_in_thread(loop, prepare, r)
+    try:
+        embeds = await worker
+        return embeds, None, bool(left)
+    except RequestError as exc:
+        return None, str(exc), bool(left)
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"serve: image preparation failed: {type(exc).__name__}: {exc}\n")
+        return None, "", bool(left)
+    finally:
+        watcher.cancel()
+        await _wait_done(done)
+
+
+async def _chat_route(receive, send):
+    body, why = await _read_body(receive, max_body_bytes())
+    if body is None:
+        if why == "disconnected":
+            return
+        msg = "request body is empty" if why == "empty" else f"request body is larger than {max_body_bytes()} bytes (the image limit plus base64 overhead)"
+        return await _reply(send, 413 if why == "too large" else 400, {"error": {"message": msg}})
+    try:
+        r = parse_request(body)
+    except RequestError as exc:
+        return await _reply(send, 400, {"error": {"message": f"bad request: {exc}"}})
+    cid, created = f"chatcmpl-{int(time.time() * 1000)}", int(time.time())
+    if not LOCK.acquire(blocking=False):
+        return await _reply(send, 503, {"error": {"message": "the server is busy with another request; retry shortly"}}, [("Retry-After", "5")])
+    loop = asyncio.get_running_loop()
+    handed_over = False
+    try:
+        embeds, err, left = await _prepare_in_thread(loop, receive, r)
+        if left:                                 # the client left while the image was being prepared: nothing to send, free the slot
+            return
+        if embeds is None:
+            if err:
+                return await _reply(send, 400, {"error": {"message": f"bad request: {err}"}})
+            return await _reply(send, 500, {"error": {"message": "image preparation failed"}})
+        if int(embeds.shape[0]) >= STATE["max_len"]:
+            return await _reply(send, 400, {"error": {"message": f"the prompt is {int(embeds.shape[0])} tokens and the context limit is {STATE['max_len']}"}})
+        handed_over = True                       # from here the worker thread releases the slot in its own finally
+    finally:
+        if not handed_over:
+            LOCK.release()
+    if not r["stream"]:
+        cancelled, left_flag = threading.Event(), []
+
+        async def watch():                      # an abandoned request must stop generating and free the single slot
+            while True:
+                if (await receive())["type"] == "http.disconnect":
+                    left_flag.append(True)
+                    cancelled.set()
+                    return
+
+        watcher = asyncio.ensure_future(watch())
+        worker, done = _run_in_thread(loop, _complete, embeds, r, cid, created, cancelled)
+        try:
+            out = await worker
+        except RequestError as exc:
+            if left_flag:
+                return
+            return await _reply(send, 400, {"error": {"message": f"bad request: {exc}"}})
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(f"serve: generation failed: {type(exc).__name__}: {exc}\n")
+            if left_flag:
+                return
+            return await _reply(send, 500, {"error": {"message": f"generation failed: {type(exc).__name__}"}})
+        finally:
+            cancelled.set()
+            watcher.cancel()
+            await _wait_done(done)
+        if left_flag:
+            return
+        try:
+            return await _reply(send, 200, out)
+        except Exception:  # noqa: BLE001  the connection may already be closed
+            return
+    queue, cancelled = asyncio.Queue(), threading.Event()
+    put = lambda item: loop.call_soon_threadsafe(queue.put_nowait, item)  # noqa: E731
+
+    async def watch_disconnect():
+        while True:
+            if (await receive())["type"] == "http.disconnect":
+                cancelled.set()
+                return
+
+    watcher = asyncio.ensure_future(watch_disconnect())
+    worker, done = _run_in_thread(loop, _stream_worker, embeds, r, cid, created, put, cancelled)
+    try:
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+        while (item := await queue.get()) is not None:
+            await send({"type": "http.response.body", "body": item, "more_body": True})
+        await send({"type": "http.response.body", "body": b""})
+    finally:
+        cancelled.set()
+        watcher.cancel()
+        await _wait_done(done)
+
+
+async def _http(scope, receive, send):
+    path, method = scope["path"].rstrip("/"), scope["method"]
+    if method == "GET" and path == "/v1/models":
+        return await _reply(send, 200, {"object": "list", "data": [{"id": MODEL_ID, "object": "model", "owned_by": "baidu"}]})
+    if method == "GET" and path == "/health":
+        return await _reply(send, 200, {"status": "ok", "model": MODEL_ID, "context": STATE.get("max_len")})
+    if method == "POST" and path == "/v1/chat/completions":
+        return await _chat_route(receive, send)
+    await _reply(send, 404, {"error": {"message": "not found"}})
+
+
+async def app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        close = None
+        while True:
+            msg = await receive()
+            if msg["type"] == "lifespan.startup":
+                try:
+                    close = await asyncio.get_running_loop().run_in_executor(None, startup, settings())
+                except BaseException as exc:  # noqa: BLE001
+                    sys.stderr.write(f"serve: start-up failed: {type(exc).__name__}: {exc}\n")
+                    await send({"type": "lifespan.startup.failed", "message": f"{type(exc).__name__}: {exc}"})
+                    return
+                await send({"type": "lifespan.startup.complete"})
+            elif msg["type"] == "lifespan.shutdown":
+                if close:
+                    await asyncio.get_running_loop().run_in_executor(None, _close_when_idle, close)
+                await send({"type": "lifespan.shutdown.complete"})
+                return
+    elif scope["type"] == "http":
+        await _http(scope, receive, send)

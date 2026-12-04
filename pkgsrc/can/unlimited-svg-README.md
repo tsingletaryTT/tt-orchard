@@ -1,0 +1,152 @@
+---
+tags:
+- blackhole
+- p150
+- tt-dit-server
+- thin
+- tt-model-cache
+- image-to-text
+- svg
+license: mit
+pipeline_tag: image-text-to-text
+base_model:
+- baidu/Unlimited-SVG
+---
+
+# unlimited-svg-blackhole on Tenstorrent Blackhole (one chip)
+
+> Derived from [baidu/Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG) by Baidu (revision `b639846504cd82058351bd2db65da17c4a848b6c`), weights unmodified and not part of this repository. The ttnn decoder port, the host image encoder and the server in this bundle are Tenstorrent's, under the Apache License 2.0.
+
+Unlimited-SVG redraws an image as an SVG document. It is a 3.3 billion parameter model derived from DeepSeek-OCR: a SAM and CLIP image encoder, a linear projector, and a 12-layer mixture-of-experts decoder (about 0.5 billion parameters active per token) with plain multi-head attention. This bundle serves it through an OpenAI-style chat endpoint: you send one image as a data URL and get the SVG text back. The image encoder runs on the host CPU and the decoder runs on one Blackhole chip.
+
+Runs on one Blackhole chip (p150, or one chip of a p300). Mesh 1x1.
+
+## At a glance
+
+| | |
+| --- | --- |
+| Architecture | image encoder (SAM ViT-B, CLIP-L, linear projector) and a 12-layer decoder: layer 0 dense (width 6,848), layers 1 to 11 with 64 routed experts (top 6, softmax router, no renormalisation) and two shared experts, hidden size 1,280, 10 attention heads of width 128, vocabulary 129,280 |
+| Parameters | 3.3 billion in total |
+| Input | one image per request, sent as a `data:` URL (PNG, JPEG, WebP, GIF or BMP); padded to 2,048 by 2,048 on a grey canvas, no tiling |
+| Prefill | 1,060 positions for every image: the start token, 1,024 image vectors in 32 rows with 32 row-end vectors, one separator vector, and the two tokens of ` SVG:` |
+| Context | 32,768 tokens in the model; this server accepts up to 8,192 (prompt plus answer) by default |
+| Hardware | one Blackhole chip; the encoder needs host memory (see Prerequisites) |
+| Precision | bfloat16 on the chip and on the host |
+| Decoding | greedy; `temperature`, `top_p` and `seed` are checked and ignored |
+| License | MIT (model), Apache-2.0 (port, encoder and server) |
+
+## Intended use
+
+Turning a logo, icon, chart, diagram or similar flat image into an editable SVG, on one Blackhole chip, for one user at a time. Natural photographs are outside what the model's own card recommends greedy decoding for (it suggests raising the temperature for photos); this server has no sampling, so it is a poor fit for them. This package is a bring-up port: see Limitations for what was and was not measured.
+
+## Prerequisites
+
+- The [Tenstorrent CLI](https://github.com/tenstorrent/tt-cli/blob/main/docs/prerequisites.md), `tt`: `uv tool install tenstorrent` (or use tt-model alone, see the Quickstart)
+- Tenstorrent hardware: one free Blackhole chip
+- 1 GB hugepages mounted at `/dev/hugepages-1G`
+- SFPI 7.85.0 or newer on the host (the version `ttnn` 0.80.0 declares)
+- Host memory: the image encoder at 2,048 by 2,048 builds attention bias in chunks of at most 1.5 GB; budget several GB of free memory beyond the 6.7 GB checkpoint read
+- About 7 GB of free disk for the checkpoint, and the Python environment `install.sh` builds
+
+## Quickstart
+
+```bash
+tt serve <owner>/unlimited-svg-blackhole
+```
+
+`tt serve` installs the bundle into its own Python 3.12 environment from pinned requirements (`ttnn==0.80.0` from PyPI) and downloads the [`baidu/Unlimited-SVG`](https://huggingface.co/baidu/Unlimited-SVG) weights at `b639846504cd82058351bd2db65da17c4a848b6c` into your Hugging Face cache (6.7 GB, one safetensors file; they are not in this repository). The server is ready when `/health` answers and its log shows `"event": "ready"`.
+
+Without tt-cli: `tt-model serve <owner>/unlimited-svg-blackhole`. Without tt-model: run `bash install.sh`, then `bash run.sh` (it serves on 127.0.0.1, port 20190; `PORT` and `HOST` change that). The server needs one free chip: on a shared machine, lease it first.
+
+## Capabilities
+
+`GET /health`, `GET /v1/models` and `POST /v1/chat/completions` (also with `"stream": true`).
+
+- A request holds exactly one `image_url` part, in a `user` message, whose URL is a `data:image/...;base64,...` URL. The server never fetches a URL and never runs code from the model repository (the repository's own `infer()` passes model output to `eval()`; this bundle does not use it).
+- Text parts and system messages are accepted and ignored: the model's prompt is fixed (`<image> SVG:`). The reply lists this in `notes`. `temperature`, `top_p` and `seed` are checked and ignored (greedy decoding), also listed in `notes`.
+- Fields: `messages`, `max_tokens` (default 4,096) or `max_completion_tokens`, `stream`, `model`, `return_token_ids` (adds the generated token ids) and `n` (must be 1). Any other field is refused with a `400`, so that an ignored `tools` or `response_format` cannot answer a different question. A response carries `usage` and a `timings` object: `encode_s` (decoding the image and the host encoder), `prefill_s` (the chip's prefill), `decode_s` and `decode_tok_s`.
+- `finish_reason` is `stop` when the model ended the text, and `length` when `max_tokens` or the context limit cut it. An SVG cut at the limit is not valid SVG.
+- The image is limited in file size (16 MiB), in pixels (40 million) and in each side (12,000). The size is read from the file header before any pixel is decoded, and the base64 text is checked for length before it is decoded. A body over the limit gets `413`; any other refused request gets `400` with a sentence that says what to change.
+- One request runs at a time. A second one gets `503` with `Retry-After: 5`. A client that leaves stops its request at the next token.
+
+```bash
+IMG=$(base64 -w0 drawing.png)
+curl -s http://127.0.0.1:20190/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,'"$IMG"'"}}]}],"max_tokens":2048}'
+```
+
+| variable | default | meaning |
+| --- | --- | --- |
+| `UNLIMITED_SVG_MODEL_DIR` | the pinned revision from the Hugging Face cache | a directory with the model files |
+| `UNLIMITED_SVG_MAX_LEN` | 8192 | context limit in tokens, prompt plus answer; a multiple of 128, at most 32,768 |
+| `UNLIMITED_SVG_MAX_TOKENS` | 4096 | `max_tokens` when a request gives none |
+| `UNLIMITED_SVG_MAX_IMAGE_BYTES` | 16 MiB | largest image file; at most 64 MiB |
+| `UNLIMITED_SVG_MAX_PIXELS` | 40,000,000 | most pixels (width times height); at most 100,000,000 |
+| `UNLIMITED_SVG_MAX_SIDE` | 12,000 | longest side in pixels; at most 30,000 |
+
+A value above its maximum stops the server at start-up.
+
+## Expected performance
+
+What was measured, and on what. Nothing here was measured through this bundle's own `run.sh`: the bundle has been staged and gated but not yet booted on a chip, and no decode rate through the server is stated, because none was measured.
+
+The decoder port was run on one Blackhole chip with a test that compares it with Hugging Face CPU captures of the same images (bf16, greedy; settings: host router, bf16 experts, SDPA decode attention, context 2,048, `ttnn` 0.80.0). The test feeds the decoder the captured input embeddings, compares every layer's hidden state after prefill, and then runs 8 decode steps fed with the reference's own tokens.
+
+| capture | prefill logits cosine | prefill top-1 | decode top-1 over 8 steps | worst prefill layer cosine | reference |
+| --- | ---: | --- | ---: | ---: | --- |
+| shapes (800 by 600) | 0.99772 | equals the reference (127993) | 8 of 8 | 0.99858 | Hugging Face, CPU, bf16 |
+| chart (900 by 600) | 0.99506 | equals the reference | 8 of 8 | 0.9984 | same |
+| icon (640 by 640) | 0.99845 | equals the reference | 8 of 8 | 0.99864 | same |
+| flow (700 by 800) | 0.99712 | equals the reference | 8 of 8 | 0.99863 | same |
+
+The reference is the model's own code run on the CPU in bf16 on the same padded 2,048 by 2,048 images. Four generated images (shapes, a chart, an icon, a flow diagram) are the whole test set: these rows show agreement with the reference on four images. They do not show accuracy on drawings in general, and the cosines are of hidden states and logits, so they do not measure SVG text. Free-running greedy text can differ from the reference after the first few hundred tokens, because near-tied choices (the router's expert choice and the logits) flip under rounding; on the CPU, the same bf16 decomposition shows the same effect.
+
+The host image encoder (`extra_code/unlimited_svg_encoder.py`, plain torch) was compared with all four captures. The comparison ran on the CPU in bf16 with the same pinned stack the bundle installs (`torch` 2.7.0, `pillow` 10.4.0), 8 threads, on a host with a load average of 50 to 80:
+
+| image | projector cosine to the capture | projector relative difference | encoder time | image pixels equal the capture's | rows that are table lookups equal the capture's |
+| --- | ---: | ---: | ---: | --- | --- |
+| shapes (800 by 600) | 0.99968 | 2.5 percent | 52 s | yes | yes |
+| chart (900 by 600) | 0.99938 | 3.5 percent | 61 s | yes | yes |
+| icon (640 by 640) | 0.99896 | 4.5 percent | 59 s | yes | yes |
+| flow (700 by 800) | 0.99835 | 5.7 percent | 62 s | yes | yes |
+
+Both sides are bf16, so the difference is rounding. The module run against its own float32 run differs by a cosine of 0.9974 (7.2 percent relative) at 1,280 by 1,280 pixels (an earlier run of that comparison gave 0.9982 and 6.0 percent; the gap between the two was not traced), which is the same size of difference. The check passes at a cosine of 0.995. That floor was first 0.999, set after the shapes run, and the icon and flow runs fell below it with no fault in the code, so it was moved to 0.995 after all four results were known. A floor at that level catches a wrong layer and cannot see a position table resized with the wrong kernel (cosine 0.9989 for the CLIP table and 0.9967 for the SAM table in a test with those mutations); unit tests pin those kernels. With the real weights in float32 at 1,280 by 1,280 pixels, the module's SAM and CLIP outputs equal the model repository's own layers bit for bit (`scripts/unlimited_svg/cross_check_encoder.py`, which imports the repository's `deepencoder.py` from a local copy to compare; the bundle never does).
+
+Speed: not measured through the server in this version of the card. For scale only, the hardware test's decode time was 0.28 to 0.48 s per step, but that test reads back the hidden state after every layer and is not a speed measurement, and its prefill time of about 50 s includes the first compilation of the kernels. The port does not use a trace: the cache position is a Python integer and the router reads the hidden state back to the host in every MoE layer. The host encoder took 52 to 62 s per image on 8 threads while the host's load average was 50 to 80, so those figures are for a busy host. An idle host was not measured.
+
+## Limitations
+
+- Decoding is greedy only. The model's card suggests a higher temperature for photographs and natural scenes; this server ignores `temperature`.
+- One image per request, one request at a time. A request that arrives while one runs gets `503`.
+- Decode speed through the server has not been measured. It is expected to be well below the memory-bandwidth limit: the port has no trace, reads the router input back to the host in each of the 11 MoE layers, and takes the encoder's time on the host before the first token. The hardware test's step times are not speeds; use the numbers a later version of this card states.
+- The chip port was checked for 1,068 positions (a 1,060 position prefill and 8 decode steps) with a cache of 2,048 positions. Longer generations (the model card speaks of SVG documents past 10,000 tokens) were not run on the chip. The server's default limit of 8,192 positions and its ceiling of 32,768 are settings. No generation that long was measured. An SVG cut at the token limit is not valid SVG.
+- Quality of the generated SVG (does it look like the image) was not measured. No renderer was run on the output. The four captures show hidden-state agreement with the reference. They do not show visual fidelity.
+- The image encoder runs on the host CPU in bf16 and can take many seconds per request, more on a loaded host. Only the SAM-plus-CLIP flow at 2,048 by 2,048 (the model card's untiled flow) is implemented; the model's tiled flow for local views is not.
+- The image types accepted are PNG, JPEG, WebP, GIF and BMP (the first frame of an animation). An image over the limits above is refused.
+- The server has no sign-in, no TLS and no rate limit. It binds 127.0.0.1 by default; `HOST=0.0.0.0` listens on every interface, which is only for a network you trust. It decodes images that clients send; the limits above bound the memory a request can take, and they are not a substitute for keeping the port private.
+- The generated SVG is model output. Treat it as untrusted: it can hold scripts and links. Render it with a renderer that does not run scripts, and do not embed it in a web page without sanitising it.
+- Tested on one machine with Blackhole chips and `ttnn` 0.80.0 (the PyPI wheel), Python 3.12. Other board types were not tested.
+
+## Licensing
+
+The model is released by Baidu under the MIT License (`LICENSE` in the upstream repository). The decoder port, the host image encoder, the server and the tools in this bundle are Copyright 2026 Tenstorrent USA, Inc., under the Apache License 2.0 (`LICENSE`, `NOTICE` in this bundle). The encoder layers re-state those of the model repository (MIT), which adapt Meta's segment-anything (Apache License 2.0) and the DeepSeek-OCR CLIP tower (MIT); see `NOTICE`.
+
+## Related packages
+
+- Upstream model: [baidu/Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG).
+
+## Feedback
+
+Questions and reports: the Discussions tab of this repository, or support@tenstorrent.com.
+
+## Provenance
+
+| component | built from |
+| --- | --- |
+| weights | `baidu/Unlimited-SVG` at `b639846504cd82058351bd2db65da17c4a848b6c`, downloaded at first start; the bundle does not hold them |
+| decoder port | `extra_code/unlimited_svg_port.py`, written for this model and compared with the Hugging Face CPU captures as above |
+| image encoder | `extra_code/unlimited_svg_encoder.py`: the SAM, CLIP and projector layers re-stated in plain torch. It reads only tensors from the safetensors file; no code from the model repository is imported or run |
+| server | `extra_code/unlimited_svg_asgi.py` (ASGI app served by uvicorn) |
+| runner | `unlimited_svg_model.py` at the bundle root, which re-exports the app for tt-model's packager |
+| bring-up and measurement records | `docs/run-logs/2026-12-03-unlimited-svg-mirror.md`, `docs/run-logs/2026-12-03-unlimited-svg-chip-run.md` and `docs/run-logs/2026-12-03-unlimited-svg-package.md` in the tt-orchard repository |
+| integrity | `SHA256SUMS` lists the hash of every file |
