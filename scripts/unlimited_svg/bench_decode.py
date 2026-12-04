@@ -8,6 +8,12 @@ Run under a gozer lease (this opens the chip). One Blackhole chip is enough.
                            [--steps 48] [--warmup 8] [--trace-region-mb 256] [--variants legacy,static,traced]
                            [--layers 12] [--prefill-timing]
 
+`--variants` is a comma-separated list of `legacy` (the host-router decode, `port.decode`), `static` (the static graph run eagerly) and `traced` (the
+same graph replayed from a trace). An empty name, an unknown name or a name given twice is refused before the device opens. Each row records its own
+`variant` label and the `moe_mode` it ran: `legacy` is always `host` (`--moe-decode` does not apply to it), `static` and `traced` run the mode asked for.
+A variant that did not finish has no row. `compute_verdict` fails when the measured names differ from the requested names recorded in the config
+(a missing, extra or repeated name), also when it judges a saved file.
+
 Every variant starts from its own prefill of the capture's embeddings and then decodes the same token sequence (the capture's greedy ids, fed as
 given, so the three variants do identical work at identical positions). Per step it records wall time around the whole `decode` call: input copies,
 the device work and the read back of the logits. The first `--warmup` steps are not in the median (kernel compilation, first trace run). The median
@@ -41,6 +47,20 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
+VARIANTS = ("legacy", "static", "traced")
+
+
+def parse_variants(text):
+    """The names in a --variants value, in order, exactly as written (blank names kept, so a validator can see them)."""
+    return [v.strip() for v in str(text).split(",")]
+
+
+def moe_path(name, moe_decode):
+    """The MoE path a variant really runs. `legacy` is the host-router decode (`port.decode`) whatever --moe-decode says; `static` and `traced`
+    run the mode that was asked for. Recorded in every row so a row cannot be read as measuring another path than it did."""
+    return "host" if name == "legacy" else moe_decode
+
+
 def cos(a, b):
     return float(torch.nn.functional.cosine_similarity(a.double().flatten(), b.double().flatten(), dim=0))
 
@@ -58,7 +78,35 @@ def compute_verdict(res):
     variants = res.get("variants") or {}
     if not variants and "crash" not in res:
         why.append("no variant was measured")
+    # The measured variants must be the requested ones, each once, under the label they ran as and the MoE path the config asked for.
+    cfg = res.get("config") if isinstance(res.get("config"), dict) else {}
+    if not isinstance(cfg.get("variants"), str):
+        why.append("the requested variants are not recorded in the config")
+        requested = []
+    else:
+        requested = parse_variants(cfg["variants"])
+        if any(r == "" for r in requested):
+            why.append("the requested variant list has an empty name")
+        unknown = sorted({r for r in requested if r and r not in VARIANTS})
+        if unknown:
+            why.append(f"unrecognised requested variant name(s): {', '.join(unknown)}")
+        for r in sorted({r for r in requested if requested.count(r) > 1}):
+            why.append(f"variant {r} was requested twice")
+    for r in dict.fromkeys(requested):
+        if r in VARIANTS and r not in variants:
+            why.append(f"requested variant {r} was not measured")
+    for name in variants:
+        if name not in requested:
+            why.append(f"variant {name} was measured but not requested")
     for name, v in variants.items():
+        if not isinstance(v, dict):
+            why.append(f"{name}: the row is not a record")
+            continue
+        if v.get("variant") != name:
+            why.append(f"{name}: the row's label is {v.get('variant')!r}")
+        want = moe_path(name, cfg.get("moe_decode"))
+        if v.get("moe_mode") != want:
+            why.append(f"{name}: measured under MoE mode {v.get('moe_mode')!r}, expected {want!r}")
         coss = v.get("logits_cos_vs_capture_first8")
         if not isinstance(coss, list) or not coss:
             why.append(f"{name}: no logits cosines recorded")
@@ -95,6 +143,15 @@ def main():
         sys.exit("--warmup must not be negative (a negative count would take the median over the wrong steps)")
     if a.steps - a.warmup < 32:
         sys.exit("steps minus warmup must be at least 32 (the median needs 32 measured steps)")
+    names = parse_variants(a.variants)
+    if any(n == "" for n in names):
+        sys.exit(f"--variants {a.variants!r} has an empty name; give a comma-separated list from {', '.join(VARIANTS)}")
+    bad = [n for n in names if n not in VARIANTS]
+    if bad:
+        sys.exit(f"--variants names {', '.join(map(repr, bad))}, which does not exist; the names are {', '.join(VARIANTS)}")
+    dups = sorted({n for n in names if names.count(n) > 1})
+    if dups:
+        sys.exit(f"--variants names {', '.join(dups)} twice; each variant runs once, because the second row would replace the first under one name")
     res = {"config": vars(a), "variants": {}}
     dev = None
     try:
@@ -119,7 +176,7 @@ def main():
             res["prefill_timing_loadavg"] = os.getloadavg()[0]
             print("prefill first, second:", pt, flush=True)
         logits_by_variant = {}
-        for name in a.variants.split(","):
+        for name in names:
             port.reset()
             port.prefill(R["embeds"])
             if name == "traced":
@@ -138,7 +195,7 @@ def main():
                     lg.append(out)
             logits_by_variant[name] = lg
             m = times[a.warmup:]
-            v = {"median_step_s": statistics.median(m), "median_tok_s": 1.0 / statistics.median(m), "min_step_s": min(m), "max_step_s": max(m),
+            v = {"variant": name, "moe_mode": moe_path(name, a.moe_decode), "median_step_s": statistics.median(m), "median_tok_s": 1.0 / statistics.median(m), "min_step_s": min(m), "max_step_s": max(m),
                  "measured_steps": len(m), "first_steps_s": times[:a.warmup], "loadavg_before": load0, "loadavg_after": os.getloadavg()[0],
                  "top1_matches_capture": sum(1 for s in range(a.steps) if tops[s] == ids[s + 1]), "steps": a.steps,
                  "logits_cos_vs_capture_first8": [cos(lg[s], R["logits_decode"][s]) for s in range(8)]}

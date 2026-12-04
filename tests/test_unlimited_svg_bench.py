@@ -117,10 +117,10 @@ def test_a_run_crash_and_a_failing_close_keep_both_tracebacks(tiny, tmp_path, mo
     monkeypatch.setattr(sys.modules["ttnn"], "close_device", bad_close)
     code, res = run_bench_raw(tmp_path, tiny[1], monkeypatch, ["--max-len", "128", "--steps", "34", "--warmup", "2"], good_cap())   # 12 layers: refused after the device opened
     assert code == 2 and "n_layers" in res["crash"] and "close failed" in res["teardown_crash"]
-    assert set(res["verdict"]["reasons"]) == {"crash", "teardown failed"}
+    assert {"crash", "teardown failed"} <= set(res["verdict"]["reasons"])
 
 
-@pytest.mark.parametrize("flags", [["--help"], ["--steps", "x"], ["--no-such-flag"], ["--moe-decode", "nope"]])
+@pytest.mark.parametrize("flags", [["--help"], ["--steps", "x"], ["--no-such-flag"], ["--moe-decode", "nope"], ["--moe-decode", "host"]])
 def test_help_and_usage_errors_leave_an_existing_result_alone(tiny, tmp_path, monkeypatch, flags):
     (tmp_path / "out.json").write_bytes(PASS_BYTES)
     code, res = run_bench_raw(tmp_path, tiny[1], monkeypatch, flags)
@@ -151,18 +151,115 @@ def test_a_non_finite_logits_cosine_fails_the_verdict(tiny, tmp_path, monkeypatc
     assert any("non-finite" in x for x in res["verdict"]["reasons"])
 
 
+def saved(*names, cos=None, moe="sparse", requested=None):
+    """A result dict shaped like the file the bench writes, for judging without a run."""
+    return {"config": {"variants": requested if requested is not None else ",".join(names), "moe_decode": moe},
+            "variants": {n: {"variant": n, "moe_mode": "host" if n == "legacy" else moe, "logits_cos_vs_capture_first8": cos or [0.9] * 8} for n in names}}
+
+
 def test_the_verdict_function_judges_a_saved_result_too():
-    ok = {"variants": {"static": {"logits_cos_vs_capture_first8": [0.9] * 8}}}
+    ok = saved("static")
     assert bench_decode.compute_verdict(ok) == []
-    bad = json.loads(json.dumps({"variants": {"static": {"logits_cos_vs_capture_first8": [0.9, float("nan")] + [0.9] * 6}}}))   # NaN survives JSON
+    bad = json.loads(json.dumps(saved("static", cos=[0.9, float("nan")] + [0.9] * 6)))      # NaN survives JSON
     assert bench_decode.compute_verdict(bad) != []
-    assert bench_decode.compute_verdict({"variants": {}}) != []                         # nothing measured
+    assert bench_decode.compute_verdict({**ok, "variants": {}}) != []                   # nothing measured
     assert bench_decode.compute_verdict({**ok, "crash": "tb"}) != [] and bench_decode.compute_verdict({**ok, "teardown_crash": "tb"}) != []
 
 
 def test_a_non_finite_traced_against_untraced_cosine_fails_the_verdict():
-    ok = {"variants": {"static": {"logits_cos_vs_capture_first8": [0.9] * 8}}, "traced_vs_untraced_cos_first8": [1.0] * 8}
+    ok = {**saved("static"), "traced_vs_untraced_cos_first8": [1.0] * 8}
     assert bench_decode.compute_verdict(ok) == []
     for bad in ([1.0, float("nan")] + [1.0] * 6, [float("inf")] * 8, "x"):
         res = json.loads(json.dumps({**ok, "traced_vs_untraced_cos_first8": bad}))
         assert any("traced and untraced" in x for x in bench_decode.compute_verdict(res)), bad
+
+
+# ---- the requested variants are the measured variants (Copilot review of PR 911, round 4) -------------------------------------------------
+def opened_devices(monkeypatch):
+    opened = []
+    real = sys.modules["ttnn"].open_device
+    monkeypatch.setattr(sys.modules["ttnn"], "open_device", lambda *a, **k: (opened.append(1), real(*a, **k))[1])
+    return opened
+
+
+@pytest.mark.parametrize("variants,word", [("static,typo", "typo"), ("", "empty"), (" ", "empty"), ("static,,traced", "empty"), ("static,static", "twice"),
+                                           ("traced,legacy,traced", "twice"), ("Static", "Static"), ("static;traced", "static;traced")])
+def test_a_bad_variant_list_is_refused_before_the_device_opens(tiny, tmp_path, monkeypatch, variants, word):
+    opened = opened_devices(monkeypatch)
+    code, res = run_bench_raw(tmp_path, tiny[1], monkeypatch, [*FAST[:-2], "--variants", variants], good_cap())
+    assert isinstance(code, str) and word in code and "--variants" in code      # a usage message naming the problem
+    assert opened == [] and res is None                                        # no device, and no result file that could pass
+
+
+@pytest.mark.parametrize("variants", ["legacy", "static", "traced", "legacy,static,traced", "traced,static"])
+def test_every_valid_variant_list_is_measured_exactly_as_requested(tiny, tmp_path, monkeypatch, variants):
+    code, res = run_bench_raw(tmp_path, tiny[1], monkeypatch, [*FAST[:-2], "--variants", variants], good_cap())
+    assert code == 0 and res["verdict"]["pass"] is True
+    assert list(res["variants"]) == variants.split(",")
+    assert all(v["variant"] == n for n, v in res["variants"].items())
+
+
+def test_spaces_around_names_do_not_change_what_is_measured(tiny, tmp_path, monkeypatch):
+    code, res = run_bench_raw(tmp_path, tiny[1], monkeypatch, [*FAST[:-2], "--variants", "static, traced"], good_cap())
+    assert code == 0 and list(res["variants"]) == ["static", "traced"]              # ' traced' still runs the traced variant (it once ran as an eager step under that key)
+    assert res["traced_equals_untraced_first8"] is True and res["variants"]["traced"]["variant"] == "traced"
+
+
+@pytest.mark.parametrize("moe,variants,want", [
+    ("sparse", "legacy,static,traced", {"legacy": "host", "static": "sparse", "traced": "sparse"}),
+    ("dense", "legacy,static", {"legacy": "host", "static": "dense"}),          # --moe-decode has no effect on `legacy`, and the row says so
+])
+def test_a_row_says_which_moe_path_it_measured(tiny, tmp_path, monkeypatch, moe, variants, want):
+    """`legacy` is the host-router decode whatever --moe-decode says; static and traced use the mode that was asked for."""
+    code, res = run_bench_raw(tmp_path, tiny[1], monkeypatch, [*FAST[:-2], "--moe-decode", moe, "--variants", variants], good_cap())
+    assert {n: v["moe_mode"] for n, v in res["variants"].items()} == want, res.get("crash")
+
+
+def test_a_variant_that_crashes_gets_no_row_and_fails_the_verdict(tiny, tmp_path, monkeypatch):
+    real = ttnn_port.UnlimitedSVGPort.decode_static
+
+    def traced_fails(self, token, traced=False, tap=None):
+        if traced:
+            raise RuntimeError("traced step failed")
+        return real(self, token, traced=traced, tap=tap)
+    monkeypatch.setattr(ttnn_port.UnlimitedSVGPort, "decode_static", traced_fails)
+    code, res = run_bench_raw(tmp_path, tiny[1], monkeypatch, [*FAST[:-2], "--variants", "static,traced"], good_cap())
+    assert code == 2 and list(res["variants"]) == ["static"] and "traced step failed" in res["crash"]
+    assert any("traced" in x and "not measured" in x for x in res["verdict"]["reasons"])
+
+
+def test_the_verdict_compares_measured_with_requested_variants():
+    cv = bench_decode.compute_verdict
+    assert cv(saved("legacy", "static", "traced")) == []
+    assert cv(saved("static", "traced", requested="static,traced")) == []
+    assert any("traced" in x and "not measured" in x for x in cv(saved("static", requested="static,traced")))               # requested, never measured
+    assert any("legacy" in x for x in cv(saved("static", "legacy", requested="static")))                                  # measured, never requested
+    assert any("twice" in x for x in cv(saved("static", requested="static,static")))                                      # one name run twice
+    assert any("typo" in x for x in cv(saved("static", requested="static,typo")))                                         # an unknown name
+    assert cv(saved("static", requested="")) != [] and cv(saved("static", requested="static,")) != []                      # empty names
+    assert cv(saved("static", requested="Static")) != []
+    res = saved("static")
+    del res["config"]["variants"]
+    assert any("not recorded" in x for x in cv(res))                                                                       # nothing to compare with
+    assert cv({**res, "config": {}}) != [] and cv({"variants": res["variants"]}) != []
+
+
+def test_the_verdict_checks_each_rows_label_and_moe_path():
+    cv = bench_decode.compute_verdict
+    res = saved("static", "traced")
+    res["variants"]["traced"]["variant"] = "static"                                  # a row filed under another name than it measured
+    assert any("traced" in x and "label" in x for x in cv(res))
+    res = saved("static", "traced")
+    res["variants"]["static"]["moe_mode"] = "dense"                                  # measured under another mode than the config asked for
+    assert any("static" in x and "mode" in x for x in cv(res))
+    res = saved("legacy")
+    res["variants"]["legacy"]["moe_mode"] = "sparse"                                 # legacy is always the host path
+    assert any("legacy" in x and "mode" in x for x in cv(res))
+    res = saved("static")
+    del res["variants"]["static"]["moe_mode"]
+    assert any("static" in x and "mode" in x for x in cv(res))
+
+
+def test_a_saved_result_is_re_judged_from_its_json_the_same_way():
+    res = json.loads(json.dumps(saved("static", requested="static,traced")))
+    assert bench_decode.compute_verdict(res) != []
