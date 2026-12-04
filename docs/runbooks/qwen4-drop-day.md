@@ -100,3 +100,7 @@ the first three lines):
 - What is sent: the problem, the failure text and code excerpts. Never weights, tokens, home paths or host names (the request is
   redacted before it is sent).
 - No spend cap for the Qwen4 bring-up (operator, 2026-11-08); `max_calls` stops a loop.
+
+## Update 2026-12-03: transformers now has Qwen4
+
+transformers PR 51678 merged on 2026-12-03. The classes are in `main` (5.26.0.dev0) and in no release (latest 5.25.1), so a reference run needs a build from `main` (`scripts/reference_venv.py '<spec>'`). The dense `qwen4` and the `qwen4_moe` family are both there; the facts and the open questions are in issue 904. The release-day check knows both families (a MoE config goes to the full-port route with the MoE reason), and the stack pin check treats anything older than 5.26.0.dev0 as below the minimum. The shapes in this page's capabilities example (hidden 5120) are still a plan: the code defaults are 2048 wide, and the real 27B shape is not known until a `config.json` is public.

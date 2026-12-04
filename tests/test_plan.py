@@ -198,3 +198,40 @@ def test_the_cli_takes_the_score_and_refuses_a_bad_one(tmp_path, capsys):
     assert json.loads(out.getvalue())["recommendation"]["gate"] == "ok"
     assert plan.main(args + ["--fidelity-bfp4", "11"], out=io.StringIO()) == 2
     assert plan.main(args + ["--fidelity-bfp4", "nan"], out=io.StringIO()) == 2
+
+
+def test_plan_says_whether_systemone_is_served_for_the_architecture(tmp_path):
+    for arch, verdict in (("Qwen3_5ForCausalLM", "served"), ("OlmoHybridForCausalLM", "http-501")):
+        d = tmp_path / arch
+        d.mkdir()
+        write_st(d / "model-00001.safetensors", MOE)
+        (d / "config.json").write_text(json.dumps({"architectures": [arch]}))
+        res = plan.plan(d, 2)
+        assert res["systemone"]["verdict"] == verdict and res["systemone"]["architecture"] == arch
+        assert res["systemone"]["note"] in plan.render(res)
+
+
+def test_plan_systemone_is_unknown_without_a_readable_config(tmp_path):
+    d = snap(tmp_path)
+    assert plan.plan(d, 2)["systemone"]["verdict"] == "unknown"
+    (d / "config.json").write_text("{not json")
+    assert plan.plan(d, 2)["systemone"]["verdict"] == "unknown"
+
+
+def test_plan_reads_a_config_that_is_a_link_into_the_cache_blobs(tmp_path):
+    model = tmp_path / "models--org--m"
+    snap_dir = model / "snapshots" / "rev"
+    (model / "blobs").mkdir(parents=True)
+    snap_dir.mkdir(parents=True)
+    write_st(snap_dir / "model-00001.safetensors", MOE)
+    (model / "blobs" / "abc").write_text(json.dumps({"architectures": ["Qwen3_5ForCausalLM"]}))
+    (snap_dir / "config.json").symlink_to("../../blobs/abc")
+    assert plan.plan(snap_dir, 2)["systemone"]["verdict"] == "served"
+
+
+def test_plan_does_not_follow_a_config_link_that_leaves_the_snapshot(tmp_path):
+    d = snap(tmp_path)
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"architectures": ["Qwen3_5ForCausalLM"]}))
+    (d / "config.json").symlink_to(outside)
+    assert plan.plan(d, 2)["systemone"]["verdict"] == "unknown"
