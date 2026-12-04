@@ -37,9 +37,18 @@ def unlimited_svg_test_files():
     return sorted(str(TESTS / n) for n in names)
 
 
-def run_blocking(blocked: str, files):
-    r = subprocess.run([sys.executable, "-c", CHILD, blocked, *files], capture_output=True, text=True, timeout=900, cwd=str(TESTS.parent))
+def run_blocking(blocked: str, files, env=None):
+    r = subprocess.run([sys.executable, "-c", CHILD, blocked, *files], capture_output=True, text=True, timeout=900, cwd=str(TESTS.parent), env=env)
     return r, r.stdout + r.stderr
+
+
+# A skip is allowed only when its reason says a feature is missing. The words below are the whole list; a reason that matches none of them fails the guard.
+SKIP_REASON = re.compile(r"(installed|not importable|could not import|No module|needs|requires|missing|not available)")
+
+
+def unknown_skips(out: str):
+    """The SKIPPED lines of a `pytest -rs` report whose reason is not one of the known ones."""
+    return [line for line in out.splitlines() if line.startswith("SKIPPED") and not SKIP_REASON.search(line)]
 
 
 def test_there_are_files_to_run():
@@ -56,5 +65,27 @@ def test_the_unlimited_svg_test_files_do_not_fail_when_a_module_is_missing(block
     summary = out.strip().splitlines()[-1] if out.strip() else ""
     assert not re.search(r"\b\d+ (failed|error)", summary) and "FAILED" not in out and "ERROR" not in out, out[-3500:]
     assert r.returncode in (0, 5), (r.returncode, out[-3500:])
+    assert unknown_skips(out) == [], unknown_skips(out)
+
+
+def test_the_skip_check_accepts_the_known_reasons_and_rejects_an_unknown_one():
+    """The whitelist stays strict: a skip whose reason names nothing known fails the guard."""
+    known = ["SKIPPED [1] tests/x.py:3: could not import 'PIL': No module named 'PIL'", "SKIPPED [1] tests/x.py:9: resident-peak reset not available here"]
+    assert unknown_skips("\n".join(known)) == []
+    odd = "SKIPPED [1] tests/x.py:5: skipped because it is Tuesday"
+    assert unknown_skips("\n".join([*known, odd])) == [odd]
+    assert unknown_skips("tests/x.py::test_a SKIPPED (unrelated) in the middle of a line") == []   # only report lines that start with SKIPPED count
+
+
+def test_the_memory_test_skips_with_a_reason_the_guard_knows_when_the_resident_peak_cannot_be_reset():
+    """Review of PR 913, round 5. On a container, a non-Linux host or a read-only /proc the memory test cannot reset the resident peak and skips. The guard
+    must accept that skip. The child is pointed, through UNLIMITED_SVG_TEST_CLEAR_REFS, at a file that cannot be written."""
+    import os
+    pytest.importorskip("torch")                   # without torch or PIL the encoder test file skips whole, and there is no memory test to point at the override
+    pytest.importorskip("PIL")
+    env = dict(os.environ, UNLIMITED_SVG_TEST_CLEAR_REFS="/proc/self/no-such-directory/clear_refs")
+    r, out = run_blocking("tt_kernel", [str(TESTS / "test_unlimited_svg_encoder.py"), "-k", "largest_allowed_image"], env=env)
+    assert r.returncode in (0, 5), (r.returncode, out[-2500:])
     skips = [line for line in out.splitlines() if line.startswith("SKIPPED")]
-    assert all(re.search(r"(installed|not importable|could not import|No module|needs|requires|missing|not available)", s) for s in skips), skips
+    assert len(skips) == 1 and "clear_refs" in skips[0], out[-2500:]       # it skipped (the override took effect) and did not pass or fail
+    assert unknown_skips(out) == [], unknown_skips(out)

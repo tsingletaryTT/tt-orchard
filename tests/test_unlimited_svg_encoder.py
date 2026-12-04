@@ -404,7 +404,12 @@ def kb(key):
             return int(line.split()[1])
 
 raw = open(path, "rb").read()
-open("/proc/self/clear_refs", "w").write("5")                      # peak resident size := current size
+import os
+try:
+    open(os.environ.get("UNLIMITED_SVG_TEST_CLEAR_REFS", "/proc/self/clear_refs"), "w").write("5")      # peak resident size := current size
+except OSError as exc:                                              # no /proc (not Linux), a read-only /proc, or a container that forbids it
+    print("the resident peak cannot be reset:", exc, file=sys.stderr)
+    sys.exit(77)
 base = kb("VmRSS")
 Image.MAX_IMAGE_PIXELS = None
 im = Image.open(io.BytesIO(raw))
@@ -413,6 +418,9 @@ px = E.to_tensor(E.prepare_image(im)).to(torch.bfloat16)
 im.close()
 print(json.dumps({"base_kb": base, "peak_kb": kb("VmHWM"), "rss_end_kb": kb("VmRSS"), "dtype": str(px.dtype)}))
 """
+
+
+_NO_PEAK_RESET = 77                    # the exit code the child uses for "this system does not let a process reset its resident peak"
 
 
 def _asgi():
@@ -425,15 +433,13 @@ def _asgi():
 
 def _measure_image_path(tmp_path, side):
     import subprocess
-    if not Path("/proc/self/clear_refs").exists():
-        pytest.skip("the resident peak can only be reset on Linux")
     png = tmp_path / "big.png"
     run = lambda *a: subprocess.run([sys.executable, "-I", "-c", _CHILD, str(ROOT / "pkgsrc" / "runtime"), *a], capture_output=True, text=True, timeout=300)  # noqa: E731
     made = run("make", str(png), str(side))
     assert made.returncode == 0, made.stderr[-500:]
     got = run("measure", str(png), str(side))
-    if got.returncode != 0 and "clear_refs" in got.stderr:
-        pytest.skip("this system does not let a process reset its resident peak")
+    if got.returncode == _NO_PEAK_RESET:
+        pytest.skip(f"resident-peak reset not available here (/proc/self/clear_refs cannot be written: {got.stderr.strip()[-120:]})")
     assert got.returncode == 0, got.stderr[-500:]
     return __import__("json").loads(got.stdout.strip().splitlines()[-1])
 
