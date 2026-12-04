@@ -188,7 +188,8 @@ class UnlimitedSVGPort:
     def reset(self):
         """Empty the KV cache and go back to position 0. Once the cache buffers exist they are refilled with zeros in place and never replaced: a
         captured trace holds the addresses of the buffers it was captured on, so a new set of buffers would leave the trace replaying against the
-        previous prompt's cache (and, on a device, against freed memory). The same trace keeps serving the next prompt after `prefill`."""
+        previous prompt's cache (and, on a device, against freed memory). `reset` allocates nothing on the device, so it is safe with a trace live. A `prefill` after it drops the trace (see `_release_trace`), so
+        the trace is captured again with `enable_trace` before the next traced decode."""
         ttnn = _ttnn()
         z = torch.zeros(1, NH, self.max_len, HD).bfloat16()
         if getattr(self, "kc", None) is None:
@@ -325,6 +326,7 @@ class UnlimitedSVGPort:
         S = embeds.shape[0]
         if S > self.max_len:
             raise ValueError(f"prompt of {S} tokens does not fit max_len {self.max_len}")
+        self._release_trace()                                  # this allocates: see _release_trace
         S_pad = pad_to(S, TILE)
         x = self._up(torch.nn.functional.pad(embeds.bfloat16(), (0, 0, 0, S_pad - S)).reshape(1, 1, S_pad, H))
         cos = self._up(self.cos_h[:S_pad].reshape(1, 1, S_pad, HD))
@@ -341,6 +343,7 @@ class UnlimitedSVGPort:
         pos = self.pos
         if pos >= self.max_len:
             raise ValueError("KV cache is full")
+        self._release_trace()                                  # this allocates: see _release_trace
         x = self._up(self.embed_host[token].reshape(1, 1, 1, H))
         cos = self._up(self.cos_h[pos].reshape(1, 1, 1, HD))
         sin = self._up(self.sin_h[pos].reshape(1, 1, 1, HD))
@@ -495,8 +498,12 @@ class UnlimitedSVGPort:
         pos = self.pos
         if pos >= self.max_len:
             raise ValueError("KV cache is full")
-        if traced and (self.trace_id is None or tap):
-            raise ValueError("call enable_trace() first, and do not tap a traced step")
+        if traced and tap:
+            raise ValueError("a traced step cannot be tapped")
+        if traced and self.trace_id is None:
+            raise ValueError("no complete trace: call enable_trace() (a prefill, a legacy decode, an eager step or a failed capture drops it)")
+        if not traced:
+            self._release_trace()                              # the eager step allocates: see _release_trace
         self._set_inputs(token, pos)
         if traced:
             ttnn.execute_trace(self.dev, self.trace_id, cq_id=0, blocking=True)
@@ -506,21 +513,41 @@ class UnlimitedSVGPort:
         self.pos = pos + 1
         return self._host(out).reshape(-1)[:VOCAB]
 
+    def _release_trace(self):
+        """Release the live trace, if any. Every call that puts new buffers on the device (a prefill, a legacy decode, an eager static step) does this
+        first: a buffer allocated while a trace is live can land on memory the trace's captured buffers need, and the next replay then reads or
+        writes the wrong data. The cost is a new capture (`enable_trace`) after each such call."""
+        if self.trace_id is not None:
+            tid, self.trace_id, self.t_out = self.trace_id, None, None
+            _ttnn().release_trace(self.dev, tid)
+
     def enable_trace(self):
         """Compile the step once, then capture it as a trace on the persistent input tensors. Call after `prefill` (the compile run writes one stale cache row
         at the current position, which the real step at that position overwrites before reading). Refused when the cache is full. Calling it again
-        releases the previous trace first. `reset` keeps the trace valid, so one capture serves any number of prompts. The device needs a trace region (open_device(trace_region_size=...))."""
+        releases the previous trace first. The trace id is recorded only when the capture has ended successfully; on any failure the half-captured
+        trace is closed and released and the port has no trace. `prefill`, `decode` and eager `decode_static` release the trace, so a server that
+        resets for every request calls `enable_trace` again after each prefill (one eager step plus one capture on warm kernels). The device needs
+        a trace region (open_device(trace_region_size=...))."""
         ttnn = _ttnn()
         self._need_static()
         if self.pos >= self.max_len:                       # the compile run writes one cache row at `pos`, which would be out of range
             raise ValueError("KV cache is full")
-        if self.trace_id is not None:                      # a second capture must not leave the first one allocated in the trace region
-            ttnn.release_trace(self.dev, self.trace_id)
-            self.trace_id = None
+        self._release_trace()                              # a second capture must not leave the first one allocated in the trace region
         self._set_inputs(0, self.pos)
         self._graph()
         ttnn.synchronize_device(self.dev)
-        self.trace_id = ttnn.begin_trace_capture(self.dev, cq_id=0)
-        self.t_out = self._graph()
-        ttnn.end_trace_capture(self.dev, self.trace_id, cq_id=0)
-        ttnn.synchronize_device(self.dev)
+        tid = ttnn.begin_trace_capture(self.dev, cq_id=0)
+        ended = False
+        try:
+            t_out = self._graph()
+            ttnn.end_trace_capture(self.dev, tid, cq_id=0)
+            ended = True
+            ttnn.synchronize_device(self.dev)
+        except BaseException:
+            try:
+                if not ended:
+                    ttnn.end_trace_capture(self.dev, tid, cq_id=0)     # close the open capture so later ops are not recorded into it
+            finally:
+                ttnn.release_trace(self.dev, tid)
+            raise
+        self.trace_id, self.t_out = tid, t_out

@@ -135,7 +135,11 @@ def install():
     m.ge = lambda a, b: _r((_v(a) >= _v(b)).float(), _dt(a))
     m.permute = lambda a, dims: FakeTensor(_v(a).permute(*dims).contiguous(), a.dtype)
     m.sum = lambda a, dim, keepdim=False: _r(_v(a).sum(dim, keepdim=keepdim), _dt(a))
-    m.to_device = lambda a, dev=None, memory_config=None: FakeTensor(a.t.clone(), a.dtype)
+    def to_device(a, dev=None, memory_config=None):
+        if state["tapes"] and not state["cap"]:
+            raise RuntimeError("ttnn.to_device allocates device memory while a trace is live")
+        return FakeTensor(a.t.clone(), a.dtype)
+    m.to_device = to_device
 
     def copy_host_to_device_tensor(host, dev, cq_id=0):
         dev.t = host.t.clone()
@@ -159,11 +163,21 @@ def install():
     state = {"cap": False, "tape": [], "tapes": {}, "next_id": 1, "log": []}      # tapes: live trace id -> its tape; log: ("capture"|"release", id)
     forbidden_on_device = {"to_torch"}
 
+    # Ops that put new buffers on the device. While a trace is live (captured and still allocated) and nothing is being captured or replayed, a new buffer
+    # can land on memory the trace's buffers need, so the stand-in refuses it, as it refuses host traffic during capture. In-place writes, host
+    # tensors and read backs do not allocate.
+    allocation_free = {"to_torch", "fill_cache", "update_cache", "paged_update_cache"}
+
+    def allocates(name, k):
+        return name not in allocation_free and not (name == "from_torch" and k.get("device") is None)
+
     def recorded(name, fn):
         def w(*a, **k):
             if state["cap"]:
                 if name in forbidden_on_device or (name == "from_torch" and k.get("device") is not None):
                     raise RuntimeError(f"ttnn.{name} during trace capture")
+            elif state["tapes"] and allocates(name, k):
+                raise RuntimeError(f"ttnn.{name} allocates device memory while a trace is live")
             out = fn(*a, **k)
             if state["cap"]:
                 state["tape"].append((fn, a, k, out))
@@ -195,6 +209,7 @@ def install():
         del state["tapes"][tid]
         state["log"].append(("release", tid))
     m.release_trace = release_trace
+    m.capturing = lambda: state["cap"]                       # true between begin_trace_capture and end_trace_capture
     m.live_traces = lambda: sorted(state["tapes"])           # the stand-in's own view of allocated traces, for tests
 
     def execute_trace(dev, tid, cq_id=0, blocking=True):
