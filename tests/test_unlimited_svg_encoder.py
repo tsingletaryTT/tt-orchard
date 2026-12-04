@@ -267,6 +267,7 @@ def test_the_sam_position_table_uses_the_antialiased_bicubic_kernel_of_the_model
 # ---- the loader ----------------------------------------------------------------------------------------------------------------
 
 def _write(tmp_path, tensors):
+    pytest.importorskip("safetensors.torch", reason="safetensors is not installed")
     from safetensors.torch import save_file
     p = tmp_path / "w.safetensors"
     save_file(tensors, str(p))
@@ -274,6 +275,7 @@ def _write(tmp_path, tensors):
 
 
 def _tokenizer(tmp_path):
+    pytest.importorskip("tokenizers", reason="tokenizers is not installed")
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
     alphabet = pre_tokenizers.ByteLevel.alphabet()
     tok = Tokenizer(models.BPE({c: i for i, c in enumerate(sorted(alphabet))}, [], unk_token=None))

@@ -21,8 +21,18 @@ import pytest
 from orchard import can
 
 ROOT = Path(__file__).resolve().parent.parent
-HAVE_TT_MODEL = shutil.which("tt-model") is not None
-needs_tt_model = pytest.mark.skipif(not HAVE_TT_MODEL, reason="tt-model is not installed")
+
+
+def _importable(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+# staging runs the `tt-model` program, and the gate reads the manifest with tt-model's own module `tt_kernel`; both are needed
+HAVE_TT_MODEL = shutil.which("tt-model") is not None and _importable("tt_kernel")
+needs_tt_model = pytest.mark.skipif(not HAVE_TT_MODEL, reason="tt-model and its tt_kernel module are not both installed")
 REV = "b639846504cd82058351bd2db65da17c4a848b6c"
 CARD = ROOT / "pkgsrc" / "can" / "unlimited-svg-README.md"
 
@@ -125,6 +135,7 @@ def test_the_boot_check_sends_the_image_in_every_request(spec):
 
 
 def test_the_servers_validator_accepts_every_boot_check_request_and_reads_the_same_image(spec, server):
+    pytest.importorskip("PIL", reason="PIL is not installed, and the server opens the image with it")
     limits = server.settings({})
     urls = set()
     for name, body in boot_bodies(spec).items():

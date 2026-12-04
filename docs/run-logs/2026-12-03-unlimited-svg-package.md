@@ -86,3 +86,11 @@ Each fix started from a failing test, and each guard has a mutation that turns a
 
 Order of refusals changed: a busy server now answers 503 before it validates anything, so a malformed request sent while another runs gets 503 (it used to get 400).
 After the float32 change the shapes capture was run through `check_encoder.py` again: the projector cosine is 0.9996784 and the largest absolute difference 0.2285, both equal to the earlier run, so the bfloat16 path is unchanged. The other three images were not re-run.
+
+## Run without the optional packages (coordinator check on a bare virtual environment, pytest only)
+
+The four test files of this PR collected on that environment, and `tests/test_can_unlimited_svg.py` then had one failure (the validator test needs PIL, which the server imports when it opens the image) and three errors (the gate tests need `tt_kernel`, tt-model's own module, and were guarded only by finding the `tt-model` program). The same run showed that two encoder loader tests needed `tokenizers` and `safetensors` without skipping.
+
+- The PIL test skips with `pytest.importorskip("PIL", reason=...)`. The staging tests skip unless the `tt-model` program and `tt_kernel` are both available, and the skip reason says so. The two loader tests skip when `safetensors` or `tokenizers` is missing.
+- `tests/test_unlimited_svg_run_without_extras.py` runs the Unlimited-SVG test files in a child process in which one of PIL, `tt_kernel`, torch, `tokenizers` or `safetensors` (or PIL and `tt_kernel` together) cannot be imported, and requires that nothing fails or errors and that each skip names what is missing. It was red before the fixes (four cases) and four mutations that remove one guard each turn it red. `tests/test_unlimited_svg_collect_without_torch.py` from PR 909 checks collection only, and its file pattern already includes the four files here.
+- On the bare environment after the fixes: 21 passed, 7 skipped, nothing failed.
