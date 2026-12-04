@@ -292,3 +292,125 @@ def test_a_failure_after_the_capture_ended_also_releases_the_trace(tiny):
     assert port.trace_id is None and tt.live_traces() == []
     with pytest.raises(ValueError, match="enable_trace"):
         port.decode_static(5, traced=True)
+
+
+# ---- a failure that cannot be recovered from leaves the port unusable (Copilot review of PR 911, round 3) --------------------------------
+# After a failed capture the port closes the capture and releases the trace. If that cleanup fails too, the chip may still be in capture mode or
+# hold a trace nobody can name, and any further device work could be recorded into it or land on its memory. The port then refuses all device
+# work until the server is restarted, as the Granite runtime does (`pkgsrc/runtime/granite_trace.py`: mark_unusable / check_usable).
+def make_unusable(port, how):
+    """Drive `port` into each way recovery can fail. Returns a function that undoes the stand-in patches."""
+    tt = sys.modules["ttnn"]
+    saved = {k: getattr(tt, k) for k in ("begin_trace_capture", "end_trace_capture", "release_trace")}
+
+    def boom(*a, **k):
+        raise Boom("injected")
+    if how == "begin_raises":
+        tt.begin_trace_capture = boom
+    elif how == "cleanup_end_raises":                                     # the capture fails, then closing it fails as well
+        port._graph = failing_after(1, port._graph)
+        tt.end_trace_capture = boom
+    elif how == "cleanup_release_raises":                                 # the capture fails, the capture closes, the release fails
+        port._graph = failing_after(1, port._graph)
+        tt.release_trace = boom
+    elif how == "release_after_end_raises":                               # the capture ended, a later step failed, and the release fails
+        real = tt.synchronize_device
+        tt.synchronize_device = failing_after(1, real)
+        tt.release_trace = boom
+        saved["synchronize_device"] = real
+    else:
+        raise AssertionError(how)
+
+    def undo():
+        for k, v in saved.items():
+            setattr(tt, k, v)
+        port.__dict__.pop("_graph", None)
+    return undo
+
+
+HOWS = ["begin_raises", "cleanup_end_raises", "cleanup_release_raises", "release_after_end_raises"]
+
+
+@pytest.mark.parametrize("how", HOWS)
+def test_a_failed_recovery_marks_the_port_unusable(tiny, how):
+    W, path = tiny
+    port = prefilled(path, moe_decode="sparse")
+    undo = make_unusable(port, how)
+    try:
+        with pytest.raises((Boom, RuntimeError)) as e:
+            port.enable_trace()
+        assert isinstance(e.value, Boom) or "injected" in str(e.value)       # the caller sees the failure that started it
+    finally:
+        undo()
+    assert isinstance(port.unusable, str) and "injected" in port.unusable                 # the reason is kept, and names the failure
+    assert port.trace_id is None
+
+
+ENTRY_POINTS = {
+    "reset": lambda p: p.reset(),
+    "prefill": lambda p: p.prefill(prompt_embeds(1, 20)),
+    "decode": lambda p: p.decode(5),
+    "decode_static": lambda p: p.decode_static(5),
+    "decode_static_traced": lambda p: p.decode_static(5, traced=True),
+    "enable_trace": lambda p: p.enable_trace(),
+}
+
+
+@pytest.mark.parametrize("entry", sorted(ENTRY_POINTS))
+@pytest.mark.parametrize("how", ["begin_raises", "cleanup_end_raises"])
+def test_an_unusable_port_refuses_every_device_call_even_after_the_fault_is_gone(tiny, how, entry):
+    W, path = tiny
+    tt = sys.modules["ttnn"]
+    port = prefilled(path, moe_decode="sparse")
+    undo = make_unusable(port, how)
+    try:
+        with pytest.raises((Boom, RuntimeError)):
+            port.enable_trace()
+    finally:
+        undo()                                                            # the stand-in works again; the port must still refuse
+    before = (list(tt.live_traces()), tt.capturing(), port.pos)
+    with pytest.raises(RuntimeError, match="unusable until the server is restarted"):
+        ENTRY_POINTS[entry](port)
+    assert (list(tt.live_traces()), tt.capturing(), port.pos) == before     # nothing ran on the device
+
+
+def test_a_release_that_fails_while_dropping_the_trace_marks_the_port_unusable(tiny):
+    W, path = tiny
+    tt = sys.modules["ttnn"]
+    port = prefilled(path, moe_decode="sparse")
+    port.enable_trace()
+    real = tt.release_trace
+
+    def boom(*a, **k):
+        raise Boom("injected")
+    tt.release_trace = boom
+    try:
+        with pytest.raises(Boom):
+            port.prefill(prompt_embeds(1, 20))                            # a prefill drops the live trace first, and that fails
+    finally:
+        tt.release_trace = real
+    assert port.unusable and port.trace_id is None
+    with pytest.raises(RuntimeError, match="unusable until the server is restarted"):
+        port.decode_static(5)
+
+
+def test_a_capture_failure_that_cleans_up_fine_leaves_the_port_usable(tiny):
+    W, path = tiny
+    tt = sys.modules["ttnn"]
+    port = prefilled(path, moe_decode="sparse")
+    real_end, calls = tt.end_trace_capture, []
+
+    def end_fails_once(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise Boom("first end fails")
+        return real_end(*a, **k)                                          # the cleanup's end works
+    tt.end_trace_capture = end_fails_once
+    try:
+        with pytest.raises(Boom):
+            port.enable_trace()
+    finally:
+        tt.end_trace_capture = real_end
+    assert port.unusable is None and not tt.capturing() and tt.live_traces() == []
+    port.enable_trace()                                                   # a new capture works
+    assert port.decode_static(5, traced=True).shape

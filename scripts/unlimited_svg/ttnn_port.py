@@ -128,6 +128,7 @@ class UnlimitedSVGPort:
         self.dev, self.log, self.router, self.decode_attn = dev, log, router, decode_attn
         self.moe_decode, self.static = moe_decode, moe_decode != "host"
         self.trace_id = None
+        self.unusable = None                   # a reason string once a trace failure could not be recovered from: see _mark_unusable
         self.max_len, self.L = max_len, n_layers
         self.expert_dtype = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b}[expert_dtype]
         self.hifi4 = ttnn.init_device_compute_kernel_config(
@@ -185,11 +186,23 @@ class UnlimitedSVGPort:
             self.log(f"loaded layer {i}")
 
     # ---- state ------------------------------------------------------------------------------------------
+    def _mark_unusable(self, reason: str):
+        """Record that recovery from a trace failure did not work: the chip may still be capturing, or may hold a trace this object cannot name.
+        Anything that put work on the device after that could be recorded into the capture or land on the trace's memory. The first reason is kept."""
+        if self.unusable is None:
+            self.unusable = reason
+
+    def _check_usable(self):
+        """Refuse device work once `_mark_unusable` has been called. Only a new process (a restarted server, with the chip reset) clears it."""
+        if self.unusable is not None:
+            raise RuntimeError(f"the chip is unusable until the server is restarted: {self.unusable}")
+
     def reset(self):
         """Empty the KV cache and go back to position 0. Once the cache buffers exist they are refilled with zeros in place and never replaced: a
         captured trace holds the addresses of the buffers it was captured on, so a new set of buffers would leave the trace replaying against the
         previous prompt's cache (and, on a device, against freed memory). `reset` allocates nothing on the device, so it is safe with a trace live. A `prefill` after it drops the trace (see `_release_trace`), so
         the trace is captured again with `enable_trace` before the next traced decode."""
+        self._check_usable()
         ttnn = _ttnn()
         z = torch.zeros(1, NH, self.max_len, HD).bfloat16()
         if getattr(self, "kc", None) is None:
@@ -322,6 +335,7 @@ class UnlimitedSVGPort:
     def prefill(self, embeds: torch.Tensor, tap=None) -> torch.Tensor:
         """embeds [S, 1280] (the merged text and image embeddings, as HF builds them). Returns last-row logits [129280] float32.
         `tap(layer, hidden [S,1280] float32)` is called after each layer when given (a read back per layer)."""
+        self._check_usable()
         ttnn = _ttnn()
         S = embeds.shape[0]
         if S > self.max_len:
@@ -340,6 +354,7 @@ class UnlimitedSVGPort:
 
     def decode(self, token: int, tap=None) -> torch.Tensor:
         """One token at the next position. Returns logits [129280] float32."""
+        self._check_usable()
         pos = self.pos
         if pos >= self.max_len:
             raise ValueError("KV cache is full")
@@ -493,6 +508,7 @@ class UnlimitedSVGPort:
     def decode_static(self, token: int, traced: bool = False, tap=None) -> torch.Tensor:
         """One token at the next position through the static graph, eager or replayed from the trace. Returns logits [129280] float32.
         `tap` (eager only) reads back every layer."""
+        self._check_usable()
         ttnn = _ttnn()
         self._need_static()
         pos = self.pos
@@ -519,15 +535,21 @@ class UnlimitedSVGPort:
         writes the wrong data. The cost is a new capture (`enable_trace`) after each such call."""
         if self.trace_id is not None:
             tid, self.trace_id, self.t_out = self.trace_id, None, None
-            _ttnn().release_trace(self.dev, tid)
+            try:
+                _ttnn().release_trace(self.dev, tid)
+            except BaseException as e:
+                self._mark_unusable(f"releasing trace {tid} failed ({e!r}); its memory may still be in use")
+                raise
 
     def enable_trace(self):
         """Compile the step once, then capture it as a trace on the persistent input tensors. Call after `prefill` (the compile run writes one stale cache row
         at the current position, which the real step at that position overwrites before reading). Refused when the cache is full. Calling it again
         releases the previous trace first. The trace id is recorded only when the capture has ended successfully; on any failure the half-captured
-        trace is closed and released and the port has no trace. `prefill`, `decode` and eager `decode_static` release the trace, so a server that
+        trace is closed and released and the port has no trace. If closing or releasing fails too (or `begin_trace_capture` itself raises), the port is marked
+        unusable and every later call raises RuntimeError until the server is restarted. `prefill`, `decode` and eager `decode_static` release the trace, so a server that
         resets for every request calls `enable_trace` again after each prefill (one eager step plus one capture on warm kernels). The device needs
         a trace region (open_device(trace_region_size=...))."""
+        self._check_usable()
         ttnn = _ttnn()
         self._need_static()
         if self.pos >= self.max_len:                       # the compile run writes one cache row at `pos`, which would be out of range
@@ -536,18 +558,28 @@ class UnlimitedSVGPort:
         self._set_inputs(0, self.pos)
         self._graph()
         ttnn.synchronize_device(self.dev)
-        tid = ttnn.begin_trace_capture(self.dev, cq_id=0)
+        try:
+            tid = ttnn.begin_trace_capture(self.dev, cq_id=0)
+        except BaseException as e:
+            # Whether capture mode started is unknown and there is no id to close it with.
+            self._mark_unusable(f"begin_trace_capture failed ({e!r}); the chip may be in capture mode")
+            raise
         ended = False
         try:
             t_out = self._graph()
             ttnn.end_trace_capture(self.dev, tid, cq_id=0)
             ended = True
             ttnn.synchronize_device(self.dev)
-        except BaseException:
+        except BaseException as err:
+            # Close the capture and release the trace. If either step fails, the chip is in a state this object cannot repair: refuse further work.
             try:
                 if not ended:
                     ttnn.end_trace_capture(self.dev, tid, cq_id=0)     # close the open capture so later ops are not recorded into it
-            finally:
+            except BaseException as e:
+                self._mark_unusable(f"capture of trace {tid} failed ({err!r}) and closing it failed too ({e!r}); the chip may still be in capture mode")
+            try:
                 ttnn.release_trace(self.dev, tid)
+            except BaseException as e:
+                self._mark_unusable(f"capture of trace {tid} failed ({err!r}) and releasing it failed too ({e!r}); its memory may still be in use")
             raise
         self.trace_id, self.t_out = tid, t_out

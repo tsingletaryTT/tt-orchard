@@ -17,6 +17,7 @@ Exit status: 0 pass, 1 a round failed, 2 a crash. The result file holds the roun
 """
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
@@ -33,6 +34,42 @@ DECODE_LOGITS_COS_MIN = 0.99          # the same floor hw_test.py holds the deco
 
 def cos(a, b):
     return float(torch.nn.functional.cosine_similarity(a.double().flatten(), b.double().flatten(), dim=0))
+
+
+def _finite_number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def compute_verdict(res):
+    """The reasons a result fails, as a list (empty means it passes). Pure over the result dict, so a saved file can be judged again.
+
+    Every comparison is written so that a value which is not a finite number fails: `not (finite and cos >= floor)`, never `cos < floor`, which
+    is False for NaN. A cosine list shorter than the steps also fails (a truncated list would pass a `min`).
+    """
+    why = []
+    if "crash" in res:
+        why.append("crash")
+    if "teardown_crash" in res:
+        why.append("teardown failed")
+    rounds = res.get("rounds") or []
+    if not rounds and "crash" not in res:
+        why.append("no round ran")
+    for r in rounds:
+        tag = f"round {r.get('round')} ({r.get('cap')})"
+        steps = r.get("steps")
+        if not (isinstance(steps, int) and not isinstance(steps, bool) and steps >= 1):
+            why.append(f"{tag}: the step count is not recorded")
+            continue
+        if r.get("top1_matches") != steps:
+            why.append(f"{tag}: top-1 matched {r.get('top1_matches')} of {steps} steps")
+        coss = r.get("logits_cos")
+        if not isinstance(coss, list) or len(coss) != steps:
+            why.append(f"{tag}: logits cosine recorded for {len(coss) if isinstance(coss, list) else 0} of {steps} steps")
+        elif not all(_finite_number(c) for c in coss):
+            why.append(f"{tag}: non-finite logits cosine")
+        elif not all(c >= DECODE_LOGITS_COS_MIN for c in coss):
+            why.append(f"{tag}: logits cosine {min(coss):.5f} < {DECODE_LOGITS_COS_MIN}")
+    return why
 
 
 def main():
@@ -64,7 +101,6 @@ def main():
         import ttnn_port as P
         dev = ttnn.open_device(device_id=a.device_id, trace_region_size=a.trace_region_mb * 1024 * 1024)
         port = P.UnlimitedSVGPort(dev, a.weights, max_len=a.max_len, router="host", moe_decode=a.moe_decode, n_layers=a.layers, log=lambda m: print(m, flush=True))
-        why = []
         for n, cap in enumerate(a.caps):
             R = torch.load(cap, weights_only=False)               # trusted capture made on this machine
             ids = R["ids"]
@@ -89,15 +125,9 @@ def main():
                    "loadavg": os.getloadavg()[0]}
             res["rounds"].append(rec)
             print(json.dumps({k: rec[k] for k in ("round", "cap", "enable_trace_seconds", "median_traced_step_s", "top1_matches")}), flush=True)
-            if match != a.steps:
-                why.append(f"round {n} ({rec['cap']}): top-1 matched {match} of {a.steps} steps")
-            if min(coss) < DECODE_LOGITS_COS_MIN:
-                why.append(f"round {n} ({rec['cap']}): logits cosine {min(coss):.5f} < {DECODE_LOGITS_COS_MIN}")
-        res["verdict"] = {"pass": not why, "reasons": why, "logits_cos_min": DECODE_LOGITS_COS_MIN}
-        code = 0 if not why else 1
+        code = 0                              # the verdict is computed once, in the finally block, from the whole result
     except Exception:  # noqa: BLE001 - the traceback goes into the result file
         res["crash"] = traceback.format_exc()
-        res["verdict"] = {"pass": False, "reasons": ["crash"]}
         code = 2
     finally:
         try:
@@ -106,10 +136,12 @@ def main():
                 ttnn.close_device(dev)
         except Exception:  # noqa: BLE001 - kept next to the run's own traceback; the result is still written
             res["teardown_crash"] = traceback.format_exc()
-            res.setdefault("verdict", {"pass": False, "reasons": []})["pass"] = False
-            res["verdict"]["reasons"] = [*res["verdict"].get("reasons", []), "teardown failed"]
             code = 2
         finally:
+            why = compute_verdict(res)
+            res["verdict"] = {"pass": not why, "reasons": why, "logits_cos_min": DECODE_LOGITS_COS_MIN}
+            if code == 0 and why:
+                code = 1
             out.write_text(json.dumps(res, indent=1))
     print(json.dumps(res["verdict"]), flush=True)
     sys.exit(code)

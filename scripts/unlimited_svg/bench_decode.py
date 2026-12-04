@@ -18,11 +18,17 @@ only the step time is). Step time against N gives the cost of one MoE layer (the
 fixed ops (the intercept), with no profiler. `--prefill-timing` times the first prefill (cold program cache) and a second one in the same
 process (warm cache) before the variants run; the difference is the compile and program-creation share of a prefill.
 
+The result file always gets written: after a crash, and after a failed `close_device` too (kept as `teardown_crash`, next to the run's own `crash`).
+An existing `--out` is moved to `<out>.previous` once the arguments parse (`--help` and usage errors touch nothing). Exit status: 0 the run completed,
+1 a non-finite logits cosine, 2 a crash or a failed teardown. The verdict (`compute_verdict`) judges only that the run completed and every cosine is
+a finite number. It does not judge accuracy: the numbers are for speed, and `hw_test.py` and `check_reuse.py` hold the accuracy floors.
+
 It also records what each variant produced: top-1 agreement with the capture's next id at every step, and logits cosine against the capture for the
 steps the capture holds (the first 8), and traced against untraced static logits (should be identical).
 """
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
@@ -39,6 +45,31 @@ def cos(a, b):
     return float(torch.nn.functional.cosine_similarity(a.double().flatten(), b.double().flatten(), dim=0))
 
 
+def compute_verdict(res):
+    """The reasons a bench result fails, as a list (empty means it passes). Pure over the result dict, so a saved file can be judged again.
+
+    A NaN or infinite cosine is a failure: every comparison below is written so that a value which is not a finite number fails.
+    """
+    why = []
+    if "crash" in res:
+        why.append("crash")
+    if "teardown_crash" in res:
+        why.append("teardown failed")
+    variants = res.get("variants") or {}
+    if not variants and "crash" not in res:
+        why.append("no variant was measured")
+    for name, v in variants.items():
+        coss = v.get("logits_cos_vs_capture_first8")
+        if not isinstance(coss, list) or not coss:
+            why.append(f"{name}: no logits cosines recorded")
+        elif not all(isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) for c in coss):
+            why.append(f"{name}: non-finite logits cosine against the capture")
+    tc = res.get("traced_vs_untraced_cos_first8")
+    if tc is not None and not (isinstance(tc, list) and all(isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) for c in tc)):
+        why.append("non-finite cosine between traced and untraced logits")
+    return why
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--weights", required=True)
@@ -53,7 +84,13 @@ def main():
     ap.add_argument("--device-id", type=int, default=0)
     ap.add_argument("--layers", type=int, default=12, help="build only the first N layers (timing only; the outputs are not the model's)")
     ap.add_argument("--prefill-timing", action="store_true", help="time a first and a second prefill in one process")
-    a = ap.parse_args()
+    a = ap.parse_args()                       # --help and usage errors exit here, before anything on disk is touched
+    out_path = Path(a.out)
+    if out_path.exists() or out_path.is_symlink():
+        try:
+            out_path.replace(out_path.with_name(out_path.name + ".previous"))     # an older result must not stand for this run, and it is kept
+        except OSError as e:
+            sys.exit(f"cannot move the existing --out aside ({e}); move or remove it and run again")
     if a.warmup < 0:
         sys.exit("--warmup must not be negative (a negative count would take the median over the wrong steps)")
     if a.steps - a.warmup < 32:
@@ -113,11 +150,18 @@ def main():
     except Exception:  # noqa: BLE001 - the traceback goes into the result file
         res["crash"] = traceback.format_exc()
     finally:
-        if dev is not None:
-            import ttnn
-            ttnn.close_device(dev)
-        Path(a.out).write_text(json.dumps(res, indent=1))
-    sys.exit(2 if "crash" in res else 0)
+        try:
+            if dev is not None:
+                import ttnn
+                ttnn.close_device(dev)
+        except Exception:  # noqa: BLE001 - kept next to the run's own traceback; the measurements are still written
+            res["teardown_crash"] = traceback.format_exc()
+        finally:
+            why = compute_verdict(res)
+            res["verdict"] = {"pass": not why, "reasons": why}
+            out_path.write_text(json.dumps(res, indent=1))
+    print(json.dumps(res["verdict"]), flush=True)
+    sys.exit(2 if ("crash" in res or "teardown_crash" in res) else (0 if not why else 1))
 
 
 if __name__ == "__main__":

@@ -98,3 +98,48 @@ def test_help_and_a_stale_result(caps, monkeypatch):
     assert code == 0 and (tmp / "reuse.json").read_bytes() == b"old pass"          # help touches nothing
     code, res = run(monkeypatch, path, tmp, [c["a"], c["b"]], "--moe-decode", "sparse")
     assert code == 0 and (tmp / "reuse.json.previous").read_bytes() == b"old pass"   # a real run moves it aside
+
+
+# ---- teardown failure and non-finite cosines (Copilot review of PR 911, round 3) ---------------------------------------------------------
+def test_a_failing_close_keeps_the_rounds_and_fails_the_run(caps, monkeypatch):
+    c, path, tmp = caps
+    def bad_close(dev):
+        raise RuntimeError("close failed")
+    monkeypatch.setattr(sys.modules["ttnn"], "close_device", bad_close)
+    code, res = run(monkeypatch, path, tmp, [c["a"], c["b"]], "--moe-decode", "sparse")
+    assert code == 2 and len(res["rounds"]) == 2 and "crash" not in res                  # the measurements and the round verdict were kept
+    assert "close failed" in res["teardown_crash"]
+    assert res["verdict"]["pass"] is False and "teardown failed" in res["verdict"]["reasons"]
+
+
+@pytest.mark.parametrize("at", [0, 7])
+def test_a_nan_logits_cosine_fails_the_round_and_the_verdict(caps, monkeypatch, at):
+    c, path, tmp = caps
+    bad = torch.load(c["b"], weights_only=False)
+    bad["logits_decode"][at] = torch.full((TINY["VOCAB"],), float("nan"))         # the cosine against this step is NaN
+    torch.save(bad, c["b"])
+    code, res = run(monkeypatch, path, tmp, [c["a"], c["b"]], "--moe-decode", "sparse")
+    assert code == 1 and res["verdict"]["pass"] is False
+    assert any("round 1" in x and "non-finite" in x for x in res["verdict"]["reasons"]) and not any("round 0" in x for x in res["verdict"]["reasons"])
+
+
+def rounds(*coss, steps=3):
+    return {"rounds": [{"round": n, "cap": f"c{n}.pt", "top1_matches": steps, "steps": steps, "logits_cos": list(c)} for n, c in enumerate(coss)]}
+
+
+def test_compute_verdict_passes_good_rounds_and_fails_each_defect():
+    nan, inf = float("nan"), float("inf")
+    assert check_reuse.compute_verdict(rounds([0.999] * 3, [0.995] * 3)) == []
+    for bad in ([nan, 1.0, 1.0], [1.0, nan, 1.0], [1.0, 1.0, nan], [inf, 1.0, 1.0], [None, 1.0, 1.0], ["0.999"] * 3, [0.5, 1.0, 1.0], [1.0, 1.0], []):
+        assert check_reuse.compute_verdict(rounds([1.0] * 3, bad)) != [], bad
+    assert check_reuse.compute_verdict({"rounds": []}) != []                                 # nothing ran
+    ok = rounds([1.0] * 3)
+    assert check_reuse.compute_verdict({**ok, "crash": "tb"}) != [] and check_reuse.compute_verdict({**ok, "teardown_crash": "tb"}) != []
+    miss = rounds([1.0] * 3)
+    miss["rounds"][0]["top1_matches"] = 2
+    assert any("top-1" in x for x in check_reuse.compute_verdict(miss))
+
+
+def test_a_saved_result_with_a_nan_cosine_is_judged_the_same_after_a_json_round_trip():
+    saved = json.loads(json.dumps(rounds([1.0] * 3, [1.0, float("nan"), 1.0])))              # json writes and reads NaN
+    assert check_reuse.compute_verdict(saved) != []
