@@ -113,7 +113,7 @@ def pad_to(n: int, m: int) -> int:
 # ---------------------------------------------------------------- the port ----------------------------------
 class UnlimitedSVGPort:
     def __init__(self, dev, weights_path: str, *, max_len: int = 4096, expert_dtype: str = "bf16", router: str = "host",
-                 decode_attn: str = "sdpa", n_layers: int = NL, moe_decode: str = "host", log=print):
+                 decode_attn: str = "sdpa", n_layers: int = NL, moe_decode: str = "host", prefill_moe: str = "loop", log=print):
         if type(n_layers) is not int or not 1 <= n_layers <= NL:       # 0 or a negative value would build an empty decoder
             raise ValueError(f"n_layers must be a whole number from 1 to {NL}, got {n_layers!r}")
         ttnn = _ttnn()
@@ -123,10 +123,13 @@ class UnlimitedSVGPort:
             raise ValueError(f"decode_attn must be 'sdpa' or 'matmul', got {decode_attn!r}")
         if moe_decode not in ("host", "dense", "dense_loop", "sparse"):
             raise ValueError(f"moe_decode must be 'host', 'dense', 'dense_loop' or 'sparse', got {moe_decode!r}")
+        if prefill_moe not in ("loop", "dense"):
+            raise ValueError(f"prefill_moe must be 'loop' or 'dense', got {prefill_moe!r}")
         if max_len % 128:
             raise ValueError("max_len must be a multiple of 128 (the SDPA key chunk)")
         self.dev, self.log, self.router, self.decode_attn = dev, log, router, decode_attn
         self.moe_decode, self.static = moe_decode, moe_decode != "host"
+        self.prefill_moe = prefill_moe
         self.trace_id = None
         self.max_len, self.L = max_len, n_layers
         self.expert_dtype = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b}[expert_dtype]
@@ -179,7 +182,7 @@ class UnlimitedSVGPort:
                 if self.static:
                     d["gate_w32"] = ttnn.from_torch(d["gate_w_host"].float().t().contiguous(), device=self.dev, dtype=ttnn.float32,
                                                     layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                if self.moe_decode in ("dense", "sparse"):
+                if self.moe_decode in ("dense", "sparse") or self.prefill_moe == "dense":
                     d["stack"] = {n: self._stack(p, n) for n in ("gate", "up", "down")}
             self.layers.append(d)
             self.log(f"loaded layer {i}")
@@ -270,6 +273,8 @@ class UnlimitedSVGPort:
         S_pad = x.shape[2]
         ids, w = self._route(d, x, n_real)
         self.last_route = (ids, w)
+        if self.prefill_moe == "dense":
+            return self._moe_dense_prefill(d, x, ids, w, n_real)
         flat = ttnn.reshape(x, (S_pad, H))
         acc = None
         for e in range(NE):
@@ -292,6 +297,24 @@ class UnlimitedSVGPort:
             acc = part if acc is None else ttnn.add(acc, part)
         routed = ttnn.typecast(acc, ttnn.bfloat16)
         return ttnn.add(routed, self._mlp(x, d["shared"]))
+
+    def _moe_dense_prefill(self, d, x, ids, w, n_real):
+        """The prefill MoE with every expert run as one batched matmul over the stacked weights, and the router's weights (one tensor per layer,
+        the only upload) scaling the outputs: [1,64,S,1280] inputs against [1,64,K,N] weights, outputs scaled and summed over the expert axis in
+        float32, plus the shared MLP. It does 64 experts of work for every token, about ten ops per layer whatever the routing is (the expert loop
+        takes about ten ops and three uploads for each of the roughly 57 experts that have tokens). `ids`/`w` are the host router's [n_real, 6]
+        choices; rows beyond n_real get weight 0. Memory: the 64-expert activations at S rows are about 0.2 GB each in bf16."""
+        ttnn = _ttnn()
+        S_pad = x.shape[2]
+        dw = torch.zeros(S_pad, NE)
+        dw[torch.arange(n_real).unsqueeze(1), ids] = w.float()                  # dw[token, expert] = routing weight, 0 for experts not chosen
+        wb = self._up(dw.t().reshape(1, NE, S_pad, 1).contiguous().bfloat16())  # bf16 like the expert loop's routing weights
+        xr = ttnn.concat([x] * NE, dim=1)                                      # [1,64,S,1280]
+        st = d["stack"]
+        h = ttnn.multiply(ttnn.silu(ttnn.matmul(xr, st["gate"], compute_kernel_config=self.hifi4)), ttnn.matmul(xr, st["up"], compute_kernel_config=self.hifi4))
+        y = ttnn.typecast(ttnn.matmul(h, st["down"], compute_kernel_config=self.hifi4), ttnn.float32)       # [1,64,S,1280]
+        routed = ttnn.sum(ttnn.multiply(y, ttnn.typecast(wb, ttnn.float32)), dim=1, keepdim=True)           # [1,1,S,1280] float32
+        return ttnn.add(ttnn.typecast(routed, ttnn.bfloat16), self._mlp(x, d["shared"]))
 
     # ---- layers and model -------------------------------------------------------------------------------
     def _layer(self, i, x, *, mode, n_real, S_pad=None, pos=None, cos=None, sin=None):

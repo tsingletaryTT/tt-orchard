@@ -6,7 +6,7 @@ Run under a gozer lease (this opens the chip). One Blackhole chip is enough.
 
     python bench_decode.py --weights W.safetensors --cap shapes.pt --out bench.json [--moe-decode dense|dense_loop|sparse]
                            [--steps 48] [--warmup 8] [--trace-region-mb 256] [--variants legacy,static,traced]
-                           [--layers 12] [--prefill-timing]
+                           [--layers 12] [--prefill-timing] [--prefill-moe loop|dense]
 
 Every variant starts from its own prefill of the capture's embeddings and then decodes the same token sequence (the capture's greedy ids, fed as
 given, so the three variants do identical work at identical positions). Per step it records wall time around the whole `decode` call: input copies,
@@ -52,6 +52,7 @@ def main():
     ap.add_argument("--variants", default="legacy,static,traced")
     ap.add_argument("--device-id", type=int, default=0)
     ap.add_argument("--layers", type=int, default=12, help="build only the first N layers (timing only; the outputs are not the model's)")
+    ap.add_argument("--prefill-moe", default="loop", choices=["loop", "dense"], help="expert loop (first port) or dense-masked batched prefill")
     ap.add_argument("--prefill-timing", action="store_true", help="time a first and a second prefill in one process")
     a = ap.parse_args()
     if a.steps - a.warmup < 32:
@@ -67,7 +68,7 @@ def main():
             sys.exit(f"the capture holds {len(ids)} ids; --steps {a.steps} needs {a.steps + 1}")
         dev = ttnn.open_device(device_id=a.device_id, trace_region_size=a.trace_region_mb * 1024 * 1024)
         t0 = time.time()
-        port = P.UnlimitedSVGPort(dev, a.weights, max_len=a.max_len, router="host", moe_decode=a.moe_decode, n_layers=a.layers, log=lambda m: print(m, flush=True))
+        port = P.UnlimitedSVGPort(dev, a.weights, max_len=a.max_len, router="host", moe_decode=a.moe_decode, n_layers=a.layers, prefill_moe=a.prefill_moe, log=lambda m: print(m, flush=True))
         res["load_seconds"] = time.time() - t0
         if a.prefill_timing:
             pt = []

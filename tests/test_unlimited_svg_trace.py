@@ -134,7 +134,7 @@ def test_sparse_reads_exactly_the_routers_six_experts(tiny):
 
 def test_sparse_router_returns_the_host_routers_experts_and_weights(tiny):
     W, path = tiny
-    p = build(path, moe_decode="sparsest")
+    p = build(path, moe_decode="sparse")
     g = torch.Generator().manual_seed(4)
     x = (torch.randn(1, 1, 1, TINY["H"], generator=g) * 3).bfloat16()
     vals, idx = p._router_topk(p.layers[1], p._up(x))

@@ -48,6 +48,16 @@ def test_prefill_timing_records_a_first_and_a_second_prefill(tiny, tmp_path, mon
     assert len(calls) == 3                      # two timing prefills, then the variant's own
 
 
+def test_prefill_moe_flag_reaches_the_port(tiny, tmp_path, monkeypatch):
+    seen = []
+    real = ttnn_port.UnlimitedSVGPort.__init__
+    monkeypatch.setattr(ttnn_port.UnlimitedSVGPort, "__init__", lambda self, *a, **k: (seen.append(k.get("prefill_moe")), real(self, *a, **k))[1])
+    code, res = run_bench(tmp_path, tiny[1], monkeypatch, "--moe-decode", "sparse", "--layers", "2", "--prefill-moe", "dense", "--variants", "static")
+    assert code == 0 and "crash" not in res, res.get("crash")
+    assert seen == ["dense"]
+    assert res["config"]["prefill_moe"] == "dense"
+
+
 def test_bench_without_the_flags_runs_all_the_layers_and_skips_prefill_timing(tiny, tmp_path, monkeypatch):
     # tiny model has 3 layers: the default of 12 must be refused by the port, and the refusal lands in the result file as a crash
     code, res = run_bench(tmp_path, tiny[1], monkeypatch, "--moe-decode", "sparse", "--variants", "static")
