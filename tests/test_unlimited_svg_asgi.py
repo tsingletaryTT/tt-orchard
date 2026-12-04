@@ -120,8 +120,9 @@ def server(monkeypatch):
     S.LOCK.release()
 
 
-def drive(method, path, body=None, *, chunks=None, disconnect_after=None, limit_wait=10):
-    """Call the ASGI app once. Returns (status, headers dict, body bytes). `chunks` sends the body in pieces. `disconnect_after` seconds later the client leaves."""
+def drive(method, path, body=None, *, chunks=None, disconnect_after=None, limit_wait=10, headers=(), open_ended=False):
+    """Call the ASGI app once. Returns (status, headers dict, body bytes). `chunks` sends the body in pieces. `disconnect_after` seconds later the client leaves. `headers` are raw (name, value) pairs; `open_ended` leaves the body unfinished (the client
+    stops sending without leaving)."""
     sent, inbox = [], asyncio.Queue()
     consumed = {"bytes": 0}
 
@@ -137,8 +138,8 @@ def drive(method, path, body=None, *, chunks=None, disconnect_after=None, limit_
         raw = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
         pieces = chunks if chunks is not None else [raw or b""]
         for i, p in enumerate(pieces):
-            await inbox.put({"type": "http.request", "body": p, "more_body": i < len(pieces) - 1})
-        task = asyncio.ensure_future(S.app({"type": "http", "method": method, "path": path}, receive, send))
+            await inbox.put({"type": "http.request", "body": p, "more_body": open_ended or i < len(pieces) - 1})
+        task = asyncio.ensure_future(S.app({"type": "http", "method": method, "path": path, "headers": list(headers)}, receive, send))
         if disconnect_after is not None:
             await asyncio.sleep(disconnect_after)
             await inbox.put({"type": "http.disconnect"})
@@ -239,6 +240,112 @@ def test_the_stream_has_a_role_chunk_content_chunks_a_finish_chunk_and_done(serv
     assert events[0]["choices"][0]["delta"] == {"role": "assistant"}
     assert "".join(e["choices"][0]["delta"].get("content", "") for e in events) == server.svg
     assert events[-1]["choices"][0] == {"index": 0, "delta": {}, "finish_reason": "stop"}
+
+
+# ---- admission comes before the body: a busy server reads nothing ----------------------------------------------------------------
+
+def slot_is_free():
+    got = S.LOCK.acquire(blocking=False)
+    if got:
+        S.LOCK.release()
+    return got
+
+
+def test_a_busy_server_refuses_before_it_reads_any_of_the_body(server):
+    """Copilot, PR 913: the busy check ran after the whole body was buffered, so many concurrent uploads could each hold a body in memory."""
+    assert S.LOCK.acquire(blocking=False)                         # another request is running
+    try:
+        s, h, _ = drive("POST", "/v1/chat/completions", chunks=[b"x" * 10_000] * 5)
+        assert s == 503 and h["retry-after"] == "5" and drive.consumed == 0
+    finally:
+        S.LOCK.release()
+    assert server.dec.prefills == 0
+
+
+def test_a_declared_length_over_the_limit_is_refused_before_any_body_is_read(server):
+    limit = S.max_body_bytes()
+    s, _, r = drive("POST", "/v1/chat/completions", chunks=[b"{}"], headers=[(b"content-length", str(limit + 1).encode())])
+    assert s == 413 and drive.consumed == 0 and slot_is_free()
+    s, _, _ = drive("POST", "/v1/chat/completions", ask(), headers=[(b"content-length", str(limit).encode())])      # at the limit: read, and answered
+    assert s == 200
+
+
+@pytest.mark.parametrize("value", [b"abc", b"-1", b"1e3", b" ", b"10 20", b"\xff", b"9" * 40])
+def test_an_unusable_content_length_is_a_400_and_nothing_is_read(server, value):
+    s, _, _ = drive("POST", "/v1/chat/completions", chunks=[b"{}"], headers=[(b"content-length", value)])
+    assert s in (400, 413) and drive.consumed == 0 and slot_is_free()
+
+
+def test_the_slot_is_free_after_every_way_a_body_can_be_refused(server):
+    S.STATE["limits"]["max_image_bytes"] = 3000
+    assert drive("POST", "/v1/chat/completions", chunks=[b"x" * 10_000] * 50)[0] == 413 and slot_is_free()      # too large while reading
+    assert drive("POST", "/v1/chat/completions", b"")[0] == 400 and slot_is_free()                          # empty
+    assert drive("POST", "/v1/chat/completions", b"not json")[0] == 400 and slot_is_free()                  # not JSON
+    assert drive("POST", "/v1/chat/completions", {"messages": []})[0] == 400 and slot_is_free()             # a request the validator refuses
+    drive("POST", "/v1/chat/completions", chunks=[b'{"messages'], open_ended=True, disconnect_after=0.2)      # the client leaves mid-body
+    assert slot_is_free() and server.dec.prefills == 0
+
+
+def test_a_body_that_stops_arriving_gets_408_and_frees_the_slot(server, monkeypatch):
+    monkeypatch.setattr(S, "BODY_READ_TIMEOUT_S", 0.3)
+    s, _, _ = drive("POST", "/v1/chat/completions", chunks=[b'{"messages'], open_ended=True)
+    assert s == 408 and slot_is_free()
+    assert chat(ask())[0] == 200                                   # and the server still serves
+
+
+def test_a_slow_upload_holds_the_slot_so_a_second_request_is_refused_at_once(server, monkeypatch):
+    """The slot is taken at admission, before the body is read, so a request still uploading holds the slot."""
+    monkeypatch.setattr(S, "BODY_READ_TIMEOUT_S", 5)
+    t = threading.Thread(target=lambda: drive("POST", "/v1/chat/completions", chunks=[b'{"messages'], open_ended=True, disconnect_after=1.0))
+    t.start()
+    time.sleep(0.4)
+    s, h, _ = drive("POST", "/v1/chat/completions", chunks=[b"{}"])
+    t.join(timeout=10)
+    assert s == 503 and slot_is_free()                              # (drive.consumed is shared with the other thread here, so it is not read)
+
+
+# ---- streaming: include_usage and the notes --------------------------------------------------------------------------------------
+
+def sse_events(raw):
+    return [json.loads(e[6:]) for e in raw.decode().split("\n\n") if e.startswith("data: {")]
+
+
+def test_a_stream_gives_usage_in_a_last_chunk_when_asked(server):
+    s, _, raw = drive("POST", "/v1/chat/completions", ask(stream=True, stream_options={"include_usage": True}))
+    ev = sse_events(raw)
+    n_out = len(server.tok.encode(server.svg).ids)
+    assert s == 200 and raw.decode().endswith("data: [DONE]\n\n")
+    assert ev[-1]["choices"] == [] and ev[-1]["usage"] == {"prompt_tokens": 1060, "completion_tokens": n_out, "total_tokens": 1060 + n_out}
+    assert ev[-2]["choices"][0]["finish_reason"] == "stop"                         # the usage chunk follows the finish chunk
+    assert all("usage" not in e for e in ev[:-1])
+
+
+@pytest.mark.parametrize("opts", [None, {}, {"include_usage": False}])
+def test_a_stream_has_no_usage_chunk_unless_asked(server, opts):
+    body = ask(stream=True) if opts is None else ask(stream=True, stream_options=opts)
+    s, _, raw = drive("POST", "/v1/chat/completions", body)
+    assert s == 200 and all("usage" not in e for e in sse_events(raw)) and sse_events(raw)[-1]["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize("opts", [{"include_usage": "yes"}, {"include_usage": 1}, {"include_usage": None}, {"continuous_usage_stats": True}, {"x": 1}])
+def test_stream_options_are_checked(server, opts):
+    s, _, r = chat(ask(stream=True, stream_options=opts))
+    assert s == 400 and server.dec.prefills == 0
+
+
+def test_stream_options_without_a_stream_are_refused(server):
+    s, _, r = chat(ask(stream_options={"include_usage": True}))
+    assert s == 400 and "stream" in r["error"]["message"]
+
+
+def test_the_first_stream_event_carries_the_notes_like_a_plain_reply(server):
+    s, _, raw = drive("POST", "/v1/chat/completions", ask(text="describe it", temperature=0.7, stream=True))
+    ev = sse_events(raw)
+    assert s == 200 and ev[0]["choices"][0]["delta"] == {"role": "assistant"}
+    assert any("greedy" in n for n in ev[0]["notes"]) and any("text" in n for n in ev[0]["notes"])
+    assert all("notes" not in e for e in ev[1:])
+    s, _, raw = drive("POST", "/v1/chat/completions", ask(stream=True))
+    assert "notes" not in sse_events(raw)[0]                                      # no notes, no key
 
 
 # ---- the request validator --------------------------------------------------------------------------------------------------
@@ -529,7 +636,7 @@ def test_the_ceilings_themselves_are_accepted():
 def test_start_up_wires_the_encoder_and_the_port_and_serves_a_request(tmp_path, monkeypatch):
     """`startup` against a tiny checkpoint: the real `UnlimitedSVGPort` runs on `fake_ttnn`, the encoder is a stub. The server's greedy loop must
     give the same tokens as driving the port by hand, which shows the reset, the prefill, the position and the token feedback are wired right."""
-    sys.path.insert(0, str(ROOT / "scripts" / "unlimited_svg"))
+    monkeypatch.syspath_prepend(str(ROOT / "scripts" / "unlimited_svg"))
     import fake_ttnn
     import ttnn_port
     from test_unlimited_svg_port import TINY
@@ -538,8 +645,8 @@ def test_start_up_wires_the_encoder_and_the_port_and_serves_a_request(tmp_path, 
     for k, v in TINY.items():
         if k != "NL":                                                    # the port's own default depth stays 12; the two-layer model is passed below
             monkeypatch.setattr(ttnn_port, k, v)
+    monkeypatch.setitem(sys.modules, "ttnn", sys.modules.get("ttnn"))       # capture the original first, so that teardown puts it back
     fake_ttnn.install()
-    monkeypatch.setitem(sys.modules, "ttnn", sys.modules["ttnn"])
     g = torch.Generator().manual_seed(0)
     r = lambda *s, sc=0.08: (torch.randn(*s, generator=g) * sc).bfloat16()  # noqa: E731
     H, I, M, SH = TINY["H"], TINY["DENSE_I"], TINY["MOE_I"], TINY["SHARED_I"]
@@ -664,3 +771,16 @@ def test_a_model_directory_without_exactly_one_checkpoint_is_refused_at_start(tm
 def types_ns(**kw):
     import types
     return types.SimpleNamespace(**kw)
+
+
+def test_the_start_up_test_puts_the_original_ttnn_module_back(tmp_path):
+    """Copilot, PR 913: the test installed its stand-in before the monkeypatch captured the old entry, so teardown restored the stand-in."""
+    missing = object()
+    before = sys.modules.get("ttnn", missing)
+    mp = pytest.MonkeyPatch()
+    try:
+        test_start_up_wires_the_encoder_and_the_port_and_serves_a_request(tmp_path, mp)
+        assert sys.modules.get("ttnn", missing) is not before                 # the stand-in was in place during the test
+    finally:
+        mp.undo()
+    assert sys.modules.get("ttnn", missing) is before

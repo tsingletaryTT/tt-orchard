@@ -69,3 +69,20 @@ Result: HTTP 200, finish reason `length`, 64 completion tokens, 1,060 prompt tok
 - Rendering of the SVG the model writes, so no measure of visual quality.
 - A fresh install of the pinned wheels (`ttnn` 0.80.0 and the rest): the pins are copied from the other full-port cans and were not installed here.
 - A review of the server by someone else.
+
+## Review round 1 (PR 913, Copilot, seven findings, all real)
+
+Each fix started from a failing test, and each guard has a mutation that turns a test red (15 mutations, all red).
+
+| finding | change | test |
+|---|---|---|
+| The busy check ran after the whole body was read, so concurrent uploads each held a body in memory | The single slot is taken first. A busy server answers 503 and reads none of the body. The slot is held while the body is read and released on every refusal, a disconnect and a timeout. A declared `Content-Length` over the limit gets 413 and an unusable one 400, both without a read. A body that has not arrived in 120 s gets 408. | `test_a_busy_server_refuses_before_it_reads_any_of_the_body`, `test_a_declared_length_over_the_limit_...`, `test_an_unusable_content_length_...`, `test_the_slot_is_free_after_every_way_a_body_can_be_refused`, `test_a_body_that_stops_arriving_...`, `test_a_slow_upload_holds_the_slot_...` |
+| The boot answer pattern accepted an SVG with no drawing | The pattern needs a drawing element (path, rect, circle, ellipse, line, polyline, polygon, text) inside the svg. It reads structure only and does not parse the XML. | `test_the_answer_pattern_passes_a_whole_svg_...` (empty with a `viewBox`, empty group, defs only) |
+| Two attention masks were alive at once in a global block | The mask is deleted after each chunk's attention call. | `test_only_one_attention_bias_is_alive_at_a_time` (weak references checked at each build) |
+| Pixels were rounded to bfloat16 before the encoder's own cast | `to_tensor` returns float32 and `Encoder.project` casts once. A bfloat16 encoder gets the same values as before. | `test_to_tensor_normalises_...`, `test_a_float32_encoder_gets_unrounded_pixels_...` |
+| `stream_options.include_usage` was accepted and dropped | It is validated (an object, only `include_usage`, a boolean, and only with `"stream": true`) and a streamed reply ends with a chunk that has no choices and a `usage` object, before `[DONE]`. | `test_a_stream_gives_usage_...`, `test_stream_options_are_checked`, `test_stream_options_without_a_stream_are_refused` |
+| A streamed reply carried no `notes` | The first event carries `notes` when there are any. | `test_the_first_stream_event_carries_the_notes_...` |
+| The start-up test left a stand-in `ttnn` in `sys.modules` | The original entry is captured before the stand-in is installed. | `test_the_start_up_test_puts_the_original_ttnn_module_back` |
+
+Order of refusals changed: a busy server now answers 503 before it validates anything, so a malformed request sent while another runs gets 503 (it used to get 400).
+After the float32 change the shapes capture was run through `check_encoder.py` again: the projector cosine is 0.9996784 and the largest absolute difference 0.2285, both equal to the earlier run, so the bfloat16 path is unchanged. The other three images were not re-run.

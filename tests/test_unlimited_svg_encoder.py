@@ -69,13 +69,14 @@ def test_an_image_already_2048_square_is_not_resampled():
     assert E.prepare_image(im).tobytes() == im.tobytes()
 
 
-def test_to_tensor_normalises_to_minus_one_one_in_bfloat16():
+def test_to_tensor_normalises_to_minus_one_one_and_stays_in_float32():
+    """Copilot, PR 913: the pixels were rounded to bfloat16 here, before the encoder's own dtype cast, so a float32 encoder still saw rounded pixels."""
     im = Image.new("RGB", (2048, 2048), (0, 127, 255))
     x = E.to_tensor(im)
-    assert x.shape == (1, 3, 2048, 2048) and x.dtype == torch.bfloat16
+    assert x.shape == (1, 3, 2048, 2048) and x.dtype == torch.float32
     assert x[0, 0, 0, 0].item() == -1.0 and x[0, 2, 5, 5].item() == 1.0
-    assert x[0, 1, 9, 9].item() == pytest.approx((127 / 255 - 0.5) / 0.5, abs=2 ** -9)       # grey 127 is a little below zero, within bf16 rounding
-    assert x[0, 1, 9, 9].item() == torch.tensor((127 / 255 - 0.5) / 0.5).bfloat16().item()
+    assert x[0, 1, 9, 9].item() == pytest.approx((127 / 255 - 0.5) / 0.5, abs=1e-7)           # grey 127 is a little below zero
+    assert x[0, 1, 9, 9].item() != torch.tensor((127 / 255 - 0.5) / 0.5).bfloat16().item()    # not rounded to bf16 (this value does change when rounded)
 
 
 def test_to_tensor_refuses_a_wrong_size_or_mode():
@@ -124,6 +125,24 @@ class _RecordingTower(_Stub):
         return x.float().mean().reshape(1, 1, 1).expand(1, E.N_VISION, E.H).contiguous()
 
 
+def _recording_encoder(dtype):
+    tower = _RecordingTower()
+    return tower, E.Encoder(tower, [11, 22], torch.stack([torch.full((E.H,), 11.0), torch.full((E.H,), 22.0)]).to(dtype), torch.full((1, E.H), 5.0).to(dtype))
+
+
+def test_a_float32_encoder_gets_unrounded_pixels_and_a_bfloat16_one_gets_the_rounded_cast():
+    from PIL import Image
+    im = Image.new("RGB", (E.IMAGE_SIZE, E.IMAGE_SIZE), (127, 127, 127))
+    exact = E.to_tensor(im)
+    tower32, enc32 = _recording_encoder(torch.float32)
+    enc32.project(im)
+    assert tower32.seen[0].dtype == torch.float32 and torch.equal(tower32.seen[0], exact)
+    tower16, enc16 = _recording_encoder(torch.bfloat16)
+    enc16.project(im)
+    assert tower16.seen[0].dtype == torch.bfloat16 and torch.equal(tower16.seen[0], exact.to(torch.bfloat16))      # the card flow's rounding, once, at the cast
+    assert not torch.equal(tower32.seen[0].to(torch.bfloat16).float(), tower32.seen[0])                         # this image does change when rounded
+
+
 def test_embeds_runs_preprocessing_then_the_tower_then_the_merge_on_the_same_tensor():
     """`embeds` is the call the server makes. It must hand the tower the padded, normalised canvas and merge what the tower returns (a check of the wiring)."""
     from PIL import Image
@@ -137,6 +156,30 @@ def test_embeds_runs_preprocessing_then_the_tower_then_the_merge_on_the_same_ten
     assert out.shape == (1060, E.H)
     assert torch.equal(out, enc.merge(enc.project(E.prepare_image(im))))
     assert out[1, 0].item() == pytest.approx(expected_input.float().mean().item(), abs=0.02)      # the projector value landed in the first image row
+
+
+def test_only_one_attention_bias_is_alive_at_a_time(monkeypatch):
+    """Copilot, PR 913: the previous chunk's bias stayed referenced until the next one was built, so two masks (about 1 GB each in a global block at the
+    default budget) were alive together and the peak was twice the stated budget."""
+    import gc
+    import weakref
+    attn = E._SamAttention(48, 4, size=10)
+    for prm in attn.parameters():
+        torch.nn.init.normal_(prm, std=0.3)
+    attn.bias_budget = 10 * 10 * 10 * 10 * 2          # one head per call: four chunks
+    alive, real = [], E._rel_bias
+
+    def watching(*a, **k):
+        gc.collect()
+        assert not [w for w in alive if w() is not None], "an earlier bias is still alive when the next one is built"
+        out = real(*a, **k)
+        alive.append(weakref.ref(out))
+        return out
+
+    monkeypatch.setattr(E, "_rel_bias", watching)
+    with torch.inference_mode():
+        attn(torch.randn(1, 10, 10, 48))
+    assert len(alive) == 4
 
 
 # ---- the attention bias budget ------------------------------------------------------------------------------------------

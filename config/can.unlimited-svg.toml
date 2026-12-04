@@ -69,11 +69,12 @@ dst = "NOTICE"
 
 # What the boot check asks of the served bundle. The check sends its own message (request_extra replaces the text prompt): the five-shape test image
 # from the bring-up, as a data URL. The Hugging Face CPU run of the same image gave a complete SVG of 273 tokens, so 640 tokens leave room, and the
-# answer must be a whole SVG document (it ends in </svg>), which a server stuck at the token cap would not give. min_decode_tok_s is a liveness
+# answer must be a whole SVG document (it ends in </svg>) with at least one drawing element (path, rect, circle, ellipse, line, polyline, polygon or text), so
+# neither a server stuck at the token cap nor an empty canvas passes. The pattern reads structure only; it does not parse the XML. min_decode_tok_s is a liveness
 # floor, set low on purpose: the measured rates are on the card.
 [check]
 prompt = "unused: the message below replaces it"
-expect = '(?s)^\s*<svg\b[^>]*viewBox=.*</svg>\s*$'
+expect = '(?s)^\s*<svg\b[^>]*\bviewBox=[^>]*>.*<(?:path|rect|circle|ellipse|line|polyline|polygon|text)\b.*</svg>\s*$'
 max_tokens = 640
 rate_max_tokens = 96
 stream = true

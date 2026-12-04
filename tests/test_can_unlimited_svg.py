@@ -155,8 +155,12 @@ def test_the_check_asks_for_enough_tokens_for_the_reference_svg_and_waits_for_th
 def test_the_answer_pattern_passes_a_whole_svg_and_fails_text_that_is_not_one(spec):
     pat = re.compile(spec.check.expect)
     assert pat.search(HF_SVG) and pat.search("\n" + HF_SVG + "\n")
+    for shape in ("path d='M0 0'", "rect width='1' height='1'", "circle r='1'", "ellipse rx='1' ry='1'", "line x2='1'", "polygon points='0,0 1,1 0,1'", "polyline points='0,0 1,1'", "text x='1'"):
+        assert pat.search(f"<svg viewBox='0 0 1 1'><g>\n<{shape}/></g></svg>"), shape
     cut = HF_SVG[: HF_SVG.index('<g id="rectangle"')]                     # a server stuck at the token cap: no closing tag
-    for bad in (cut, HF_SVG[:-7], "Paris", "", "<svg>" + "</svg>", "I cannot draw this.\n" + HF_SVG, HF_SVG + "\nand then more text"):
+    empty = ('<svg viewBox="0 0 1024 1024"></svg>', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1">\n</svg>',
+             '<svg viewBox="0 0 1 1"><g id="a"></g></svg>', '<svg viewBox="0 0 1 1"><defs></defs><g/></svg>')
+    for bad in (cut, HF_SVG[:-7], "Paris", "", "<svg>" + "</svg>", "I cannot draw this.\n" + HF_SVG, HF_SVG + "\nand then more text", *empty):
         assert not pat.search(bad), bad[:60]
 
 

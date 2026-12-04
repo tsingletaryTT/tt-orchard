@@ -69,12 +69,13 @@ def prepare_image(image):
 
 
 def to_tensor(padded) -> torch.Tensor:
-    """[1, 3, 2048, 2048] bfloat16: scale to 0..1 in float32, subtract 0.5 and divide by 0.5 (the model's normalisation), then cast."""
+    """[1, 3, 2048, 2048] float32: scale to 0..1, subtract 0.5 and divide by 0.5 (the model's normalisation). The cast to the encoder's dtype is done by
+    the caller (`Encoder.project`), once, so that a float32 encoder sees unrounded pixels and a bfloat16 one gets the same rounding the reference applies."""
     if padded.size != (IMAGE_SIZE, IMAGE_SIZE) or padded.mode != "RGB":
         raise ValueError(f"expected a {IMAGE_SIZE}x{IMAGE_SIZE} RGB image, got {padded.size} {padded.mode}")
     buf = torch.frombuffer(bytearray(padded.tobytes()), dtype=torch.uint8).reshape(IMAGE_SIZE, IMAGE_SIZE, 3)
     x = buf.permute(2, 0, 1).float() / 255.0
-    return ((x - 0.5) / 0.5).to(torch.bfloat16).unsqueeze(0)
+    return ((x - 0.5) / 0.5).unsqueeze(0)
 
 
 # ------------------------------------------------------------------------------------------------ SAM ViT-B ------------------
@@ -136,6 +137,7 @@ class _SamAttention(nn.Module):
             n = qc.shape[0]
             outs.append(F.scaled_dot_product_attention(qc.view(1, n, Hh * W, -1), kc.view(1, n, Hh * W, -1), vc.view(1, n, Hh * W, -1),
                                                        attn_mask=bias.view(1, n, Hh * W, Hh * W)).view(n, Hh * W, -1))
+            del bias                                                           # freed before the next chunk builds its own, so the peak is one mask
         o = torch.cat(outs, 0).view(B, self.heads, Hh, W, -1).permute(0, 2, 3, 1, 4).reshape(B, Hh, W, -1)
         return self.proj(o)
 

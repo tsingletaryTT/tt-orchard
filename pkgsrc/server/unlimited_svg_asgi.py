@@ -63,6 +63,7 @@ DATA_URL = re.compile(r"data:([a-z]+/[a-z0-9.+-]+);base64,", re.IGNORECASE)
 MAX_JSON_OVERHEAD = 64 * 1024     # room in the request body for everything except the image
 CLOSE_WAIT_S = 600.0              # shutdown waits this long for a running request before it closes the model anyway
 LOCK = threading.Lock()
+BODY_READ_TIMEOUT_S = 120.0       # the longest a client may take to send its whole body; the request holds the single slot while it does
 STATE = {}
 
 # Hard ceilings for the environment settings: a setting above one is refused at start-up, so a typo cannot open the server to a decompression bomb.
@@ -241,8 +242,19 @@ def parse_request(body: bytes, limits=None) -> dict:
     for flag in ("stream", "return_token_ids"):
         if flag in obj and not isinstance(obj[flag], bool):
             raise RequestError(f"{flag} must be true or false")
-    if "stream_options" in obj and not isinstance(obj["stream_options"], dict):
-        raise RequestError("stream_options must be an object")
+    include_usage = False
+    if "stream_options" in obj:
+        so = obj["stream_options"]
+        if not isinstance(so, dict):
+            raise RequestError("stream_options must be an object")
+        if obj.get("stream") is not True:
+            raise RequestError('stream_options is only allowed with "stream": true')
+        unknown_so = sorted(str(k) for k in so if k != "include_usage")
+        if unknown_so:
+            raise RequestError(f"unsupported stream_options field(s): {', '.join(unknown_so[:5])}")
+        if "include_usage" in so and not isinstance(so["include_usage"], bool):
+            raise RequestError("stream_options.include_usage must be true or false")
+        include_usage = so.get("include_usage", False)
     if "model" in obj and not isinstance(obj["model"], str):
         raise RequestError("model must be a string")
     url, ignored = extract_image_url(obj.get("messages"))
@@ -263,7 +275,7 @@ def parse_request(body: bytes, limits=None) -> dict:
     if sampling:
         notes.append(f"decoding is greedy; {', '.join(sampling)} ignored")
     return {"image_url": url, "max_tokens": mt, "stream": obj.get("stream", False), "return_token_ids": obj.get("return_token_ids", False),
-            "notes": notes}
+            "include_usage": include_usage, "notes": notes}
 
 
 # ------------------------------------------------------------------------------------------------ the model side ------------
@@ -470,7 +482,7 @@ async def _read_body(receive, limit):
 
 
 def _obj(kind, cid, created, choice, extra=None):
-    return {"id": cid, "object": kind, "created": created, "model": MODEL_ID, "choices": [choice], **(extra or {})}
+    return {"id": cid, "object": kind, "created": created, "model": MODEL_ID, "choices": [] if choice is None else [choice], **(extra or {})}
 
 
 def _round(timings):
@@ -499,10 +511,12 @@ def _complete(embeds, r, cid, created, cancelled=None):
 
 
 def _stream_worker(embeds, r, cid, created, put, cancelled):
-    sse = lambda ch: ("data: " + json.dumps(_obj("chat.completion.chunk", cid, created, ch)) + "\n\n").encode()  # noqa: E731
-    gen = generate(embeds, r, {}, cancelled)
+    sse = lambda ch, extra=None: ("data: " + json.dumps(_obj("chat.completion.chunk", cid, created, ch, extra)) + "\n\n").encode()  # noqa: E731
+    timings = {}
+    gen = generate(embeds, r, timings, cancelled)
     try:
-        put(sse({"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}))
+        # the first event carries the notes (what the server ignored), as a plain reply does
+        put(sse({"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}, {"notes": r["notes"]} if r["notes"] else None))
         finish = "length"
         for piece, fin in gen:
             if cancelled.is_set():
@@ -511,7 +525,11 @@ def _stream_worker(embeds, r, cid, created, put, cancelled):
             if piece:
                 put(sse({"index": 0, "delta": {"content": piece}, "finish_reason": None}))
             finish = fin or finish
-        put(sse({"index": 0, "delta": {}, "finish_reason": finish}) + b"data: [DONE]\n\n")
+        last = sse({"index": 0, "delta": {}, "finish_reason": finish})
+        if r["include_usage"]:                    # stream_options.include_usage: one more chunk with no choices, then [DONE] (the OpenAI form)
+            n_prompt, n_out = timings.get("prompt_tokens", int(embeds.shape[0])), timings.get("completion_tokens", 0)
+            last += sse(None, {"usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out}})
+        put(last + b"data: [DONE]\n\n")
     except Exception as exc:  # noqa: BLE001  a failure on the chip must reach the log; the stream then ends without [DONE]
         sys.stderr.write(f"serve: generation failed: {type(exc).__name__}: {exc}\n")
     finally:
@@ -546,23 +564,49 @@ async def _prepare_in_thread(loop, receive, r):
         await _wait_done(done)
 
 
-async def _chat_route(receive, send):
-    body, why = await _read_body(receive, max_body_bytes())
-    if body is None:
-        if why == "disconnected":
-            return
-        msg = "request body is empty" if why == "empty" else f"request body is larger than {max_body_bytes()} bytes (the image limit plus base64 overhead)"
-        return await _reply(send, 413 if why == "too large" else 400, {"error": {"message": msg}})
-    try:
-        r = parse_request(body)
-    except RequestError as exc:
-        return await _reply(send, 400, {"error": {"message": f"bad request: {exc}"}})
-    cid, created = f"chatcmpl-{int(time.time() * 1000)}", int(time.time())
+def _declared_length(scope):
+    """The body size the client declared in Content-Length, or None. Raises RequestError for a value that is not a plain decimal number."""
+    values = {v for k, v in scope.get("headers") or () if k.lower() == b"content-length"}
+    if not values:
+        return None
+    if len(values) > 1:
+        raise RequestError("conflicting Content-Length headers")
+    raw = next(iter(values))
+    if not re.fullmatch(rb"[0-9]{1,30}", raw):
+        raise RequestError("Content-Length is not a whole number")
+    return int(raw)
+
+
+async def _chat_route(scope, receive, send):
+    # Admission first. The single slot is taken before any of the body is read, so a request that cannot be served costs no memory, and a request
+    # that is still uploading holds the slot. The slot is released on every path that does not hand it to the worker thread.
     if not LOCK.acquire(blocking=False):
         return await _reply(send, 503, {"error": {"message": "the server is busy with another request; retry shortly"}}, [("Retry-After", "5")])
     loop = asyncio.get_running_loop()
     handed_over = False
     try:
+        limit = max_body_bytes()
+        too_large = f"request body is larger than {limit} bytes (the image limit plus base64 overhead)"
+        try:
+            declared = _declared_length(scope)
+        except RequestError as exc:
+            return await _reply(send, 400, {"error": {"message": f"bad request: {exc}"}})
+        if declared is not None and declared > limit:
+            return await _reply(send, 413, {"error": {"message": too_large}})
+        try:
+            body, why = await asyncio.wait_for(_read_body(receive, limit), BODY_READ_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            return await _reply(send, 408, {"error": {"message": "the request body did not arrive in time"}})
+        if body is None:
+            if why == "disconnected":
+                return
+            return await _reply(send, 413 if why == "too large" else 400,
+                                {"error": {"message": "request body is empty" if why == "empty" else too_large}})
+        try:
+            r = parse_request(body)
+        except RequestError as exc:
+            return await _reply(send, 400, {"error": {"message": f"bad request: {exc}"}})
+        cid, created = f"chatcmpl-{int(time.time() * 1000)}", int(time.time())
         embeds, err, left = await _prepare_in_thread(loop, receive, r)
         if left:                                 # the client left while the image was being prepared: nothing to send, free the slot
             return
@@ -638,7 +682,7 @@ async def _http(scope, receive, send):
     if method == "GET" and path == "/health":
         return await _reply(send, 200, {"status": "ok", "model": MODEL_ID, "context": STATE.get("max_len")})
     if method == "POST" and path == "/v1/chat/completions":
-        return await _chat_route(receive, send)
+        return await _chat_route(scope, receive, send)
     await _reply(send, 404, {"error": {"message": "not found"}})
 
 
