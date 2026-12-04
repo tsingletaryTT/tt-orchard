@@ -6,6 +6,8 @@ Each case is a way a saved chip result could pass a plain `value < threshold` te
 (`NaN < x` is False), a decode-layer cosine that the partial-layer path never looked at, a layer or step that is missing.
 """
 import copy
+import os
+import signal
 import sys
 from pathlib import Path
 
@@ -146,10 +148,15 @@ def cli(tmp_path, monkeypatch):
     def run(*flags, weights=None):
         monkeypatch.setattr(sys, "argv", ["hw_test.py", "--weights", str(weights or tmp_path / "missing.safetensors"), "--cap", str(cap), "--out", str(out),
                                           "--max-len", "128", *flags])
-        with pytest.raises(SystemExit) as e:
+        try:
             hw_test.main()
+            code = "main returned"
+        except SystemExit as e:
+            code = e.code
+        except KeyboardInterrupt:                                  # an interrupt that escapes main must not abort the test run
+            code = "KeyboardInterrupt escaped main"
         import json
-        return e.value.code, (json.loads(out.read_text()) if out.exists() else None), len(opened)
+        return code, (json.loads(out.read_text()) if out.exists() else None), len(opened)
     run.out, run.tt = out, tt
     return run
 
@@ -256,3 +263,47 @@ def test_the_same_holds_after_a_json_round_trip_and_for_the_full_check():
     import json
     saved = json.loads(json.dumps({**result(12, full=True), "teardown_crash": "Traceback ..."}))
     assert hw_test.compute_verdict(saved, 12, True, 2) != []
+
+
+# ---- an interrupt is not a pass (Copilot review of PR 911, round 6) ----------------------------------------------------------------------------
+@pytest.mark.parametrize("how,code,by", [("int", 130, "SIGINT"), ("term", 143, "SIGTERM")])
+def test_an_interrupted_run_writes_a_failed_result_and_exits_non_zero(cli, monkeypatch, how, code, by):
+    import ttnn_port
+
+    def sentinel(signum, frame):
+        raise RuntimeError("SIGTERM reached the process and the script had no handler of its own")
+    old = signal.signal(signal.SIGTERM, sentinel)
+    try:
+        class Interrupted:
+            def __init__(self, *a, **k):
+                if how == "int":
+                    raise KeyboardInterrupt
+                os.kill(os.getpid(), signal.SIGTERM)
+                for _ in range(1000):
+                    pass
+        monkeypatch.setattr(ttnn_port, "UnlimitedSVGPort", Interrupted)
+        got, res, opened = cli("--layers", "1")
+        assert signal.getsignal(signal.SIGTERM) is sentinel                                  # the previous handler is back
+    finally:
+        signal.signal(signal.SIGTERM, old)
+    assert got == code and res is not None and opened == 1
+    assert res["interrupted"] is True and res["interrupted_by"] == by
+    assert res["verdict"]["pass"] is False and any("interrupted" in x for x in res["verdict"]["reasons"])
+
+
+def test_an_interrupt_while_the_device_closes_fails_the_result(cli, monkeypatch):
+    def interrupted_close(dev):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli.tt, "close_device", interrupted_close)
+    got, res, opened = cli("--layers", "1")
+    assert got == 130 and res["interrupted"] is True and "teardown_crash" in res and res["verdict"]["pass"] is False
+
+
+def test_a_saved_result_marked_interrupted_fails_offline_even_if_every_comparison_passed():
+    r = result(2)
+    assert why(r, 2) == []
+    r["interrupted"] = True
+    r["interrupted_by"] = "SIGINT"
+    assert any("interrupted" in x for x in why(r, 2))
+    import json
+    assert any("interrupted" in x for x in why(json.loads(json.dumps(r)), 2))
