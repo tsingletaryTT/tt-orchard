@@ -6,11 +6,17 @@ Run under a gozer lease (this opens the chip). One Blackhole chip is enough.
 
     python bench_decode.py --weights W.safetensors --cap shapes.pt --out bench.json [--moe-decode dense|dense_loop|sparse]
                            [--steps 48] [--warmup 8] [--trace-region-mb 256] [--variants legacy,static,traced]
+                           [--layers 12] [--prefill-timing]
 
 Every variant starts from its own prefill of the capture's embeddings and then decodes the same token sequence (the capture's greedy ids, fed as
 given, so the three variants do identical work at identical positions). Per step it records wall time around the whole `decode` call: input copies,
 the device work and the read back of the logits. The first `--warmup` steps are not in the median (kernel compilation, first trace run). The median
 over the remaining steps (at least 32) is the number to quote, with the host load average read before and after each variant.
+
+`--layers N` builds the port with only the first N layers (the logits are then not the model's, so top-1 and cosine numbers are meaningless;
+only the step time is). Step time against N gives the cost of one MoE layer (the slope) and the cost of everything else, the lm head and the
+fixed ops (the intercept), with no profiler. `--prefill-timing` times the first prefill (cold program cache) and a second one in the same
+process (warm cache) before the variants run; the difference is the compile and program-creation share of a prefill.
 
 It also records what each variant produced: top-1 agreement with the capture's next id at every step, and logits cosine against the capture for the
 steps the capture holds (the first 8), and traced against untraced static logits (should be identical).
@@ -45,6 +51,8 @@ def main():
     ap.add_argument("--max-len", type=int, default=2048)
     ap.add_argument("--variants", default="legacy,static,traced")
     ap.add_argument("--device-id", type=int, default=0)
+    ap.add_argument("--layers", type=int, default=12, help="build only the first N layers (timing only; the outputs are not the model's)")
+    ap.add_argument("--prefill-timing", action="store_true", help="time a first and a second prefill in one process")
     a = ap.parse_args()
     if a.steps - a.warmup < 32:
         sys.exit("steps minus warmup must be at least 32 (the median needs 32 measured steps)")
@@ -59,8 +67,18 @@ def main():
             sys.exit(f"the capture holds {len(ids)} ids; --steps {a.steps} needs {a.steps + 1}")
         dev = ttnn.open_device(device_id=a.device_id, trace_region_size=a.trace_region_mb * 1024 * 1024)
         t0 = time.time()
-        port = P.UnlimitedSVGPort(dev, a.weights, max_len=a.max_len, router="host", moe_decode=a.moe_decode, log=lambda m: print(m, flush=True))
+        port = P.UnlimitedSVGPort(dev, a.weights, max_len=a.max_len, router="host", moe_decode=a.moe_decode, n_layers=a.layers, log=lambda m: print(m, flush=True))
         res["load_seconds"] = time.time() - t0
+        if a.prefill_timing:
+            pt = []
+            for _ in range(2):
+                port.reset()
+                t = time.perf_counter()
+                port.prefill(R["embeds"])
+                pt.append(time.perf_counter() - t)
+            res["prefill_seconds_first_then_second"] = pt
+            res["prefill_timing_loadavg"] = os.getloadavg()[0]
+            print("prefill first, second:", pt, flush=True)
         logits_by_variant = {}
         for name in a.variants.split(","):
             port.reset()
