@@ -16,6 +16,7 @@ import math
 import os
 import struct
 import threading
+import time
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -76,6 +77,11 @@ class Fake:
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 fake.seen.append(("POST", self.path, body))
+                delays = fake.cfg.get("delays")        # seconds to wait before answering each audio request, taken in order
+                valid = ((self.path == "/v1/audio/transcriptions" and b'name="file"' in body)
+                         or (self.path == "/v1/audio/speech" and b'"input"' in body and b"no-such-voice" not in body))
+                if delays and valid:
+                    time.sleep(delays.pop(0))
                 if fake.cfg.get("post_status"):
                     return self.send(fake.cfg["post_status"], b'{"error": "boom"}')
                 if self.path == "/v1/audio/transcriptions":

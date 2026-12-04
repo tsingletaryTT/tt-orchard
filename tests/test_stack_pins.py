@@ -599,3 +599,20 @@ def test_running_the_probe_script_leaves_the_repository_on_sys_path(monkeypatch,
     with pytest.MonkeyPatch.context() as inner:           # stands for one test's own monkeypatch, undone when that test ends
         run_script(inner, capsys, mod, ["A"])
     assert repo in sys.path
+
+
+# ---- transformers' own Qwen4 classes: in main (5.26.0.dev0), in no release as of 2026-12-03 (latest 5.25.1) --------------
+
+@pytest.mark.parametrize("mtype,arch", [("qwen4", "Qwen4ForCausalLM"), ("qwen4_text", "Qwen4ForCausalLM"),
+                                        ("qwen4_moe", "Qwen4MoeForCausalLM"), ("qwen4_moe_text", "Qwen4MoeForCausalLM")])
+def test_the_released_5_25_1_is_below_the_minimum_for_the_new_qwen4_types(tmp_path, py, mtype, arch):
+    src, fake = full(tmp_path, py, model=config(tmp_path, model_type=mtype, architectures=[arch]))
+    rec = build(src, fake, probe_says("5.25.1", {arch: False}))
+    assert sp.H_BELOW in names(rec["hazards"])
+    assert "5.26.0.dev0" in rec["hazards"][0]["reason"]
+
+
+def test_a_main_build_with_the_class_passes_for_the_new_qwen4_types(tmp_path, py):
+    src, fake = full(tmp_path, py, model=config(tmp_path, model_type="qwen4", architectures=["Qwen4ForCausalLM"]))
+    rec = build(src, fake, probe_says("5.26.0.dev0", {"Qwen4ForCausalLM": True}))
+    assert rec["severity"] == "ok"

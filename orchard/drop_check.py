@@ -78,7 +78,9 @@ FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 QWEN35_TYPES = ("qwen3_5", "qwen3_5_text")
 QWEN4_EXP_TYPES = ("qwen4_exp", "qwen4_exp_text")
-QWEN4_NEW_TYPES = ("qwen4", "qwen4_text")          # a type the reference interpreter (transformers 5.19.0) does not have
+QWEN4_DENSE_TYPES = ("qwen4", "qwen4_text")        # transformers PR 51678 (merged 2026-12-03): in main (5.26.0.dev0), in no release yet
+QWEN4_MOE_TYPES = ("qwen4_moe", "qwen4_moe_text")  # the same PR: a mixture-of-experts block in every layer, no intermediate_size key
+QWEN4_NEW_TYPES = QWEN4_DENSE_TYPES + QWEN4_MOE_TYPES   # types the reference interpreter (transformers 5.19.0) does not have
 QWEN4_TYPES = QWEN4_EXP_TYPES + QWEN4_NEW_TYPES
 
 # Qwen3.8-27B's widths (tests/fixtures/model-configs/qwen3.8-27b.json). A qwen3_5 release with all of them is a weights swap.
@@ -228,14 +230,22 @@ def _parse_json(raw, name: str, reasons: list):
         return _BAD
 
 
-def _moe_layers(tc: dict, n_layers: int | None, reasons: list) -> list[int]:
-    """Layers with a routed-expert block, by the dense rule of qwen4_dense.py (Intel's vLLM patch)."""
-    experts = tc.get("num_experts", 0)
+def _moe_layers(tc: dict, n_layers: int | None, reasons: list, moe_type: bool = False) -> list[int]:
+    """Layers with a routed-expert block, by the dense rule of qwen4_dense.py (Intel's vLLM patch). A `qwen4_moe` type has the block
+    in every layer whatever `decoder_sparse_step` or `mlp_only_layers` say (its classes do not read them), and its config class defaults
+    num_experts to 512, so a config.json without the key still counts as mixture-of-experts."""
+    experts = tc.get("num_experts", 1 if moe_type else 0)
+    if moe_type and (isinstance(experts, bool) or not isinstance(experts, int) or experts <= 0):
+        # qwen4_moe's config raises for num_experts <= 0, so 0, null and false are errors here and not "no experts" (PR 905 review)
+        reasons.append(f"num_experts is {_show(experts)}; a {tc.get('model_type', 'qwen4_moe')} config needs a positive whole number")
+        return []
     if experts in (None, 0):
         return []
     if isinstance(experts, bool) or not isinstance(experts, int) or experts < 0:
         reasons.append(f"num_experts is {_show(experts)}; it must be a whole number")
         return []
+    if moe_type:
+        return list(range(n_layers or 0))     # no decoder_sparse_step or mlp_only_layers in qwen4_moe: a sparse block in every layer (PR 905 review)
     step = tc.get("decoder_sparse_step", 1)
     dense = tc.get("mlp_only_layers", []) or []
     if isinstance(step, bool) or not isinstance(step, int) or step < 1 or not isinstance(dense, list):
@@ -333,7 +343,9 @@ def classify(repo, revision, files: dict, *, capabilities=None, dev_config=None,
         elif mtype in QWEN4_TYPES:
             route = "qwen4-package"
             counts = {k: _count(tc, k, reasons) for k in COUNT_KEYS if k in tc}
-            reasons += [f"{k} is missing from the config" for k in REQUIRED_QWEN4_KEYS if k not in tc]
+            # A qwen4_moe config has moe_intermediate_size and shared_expert_intermediate_size and no intermediate_size.
+            required = tuple(k for k in REQUIRED_QWEN4_KEYS if not (mtype in QWEN4_MOE_TYPES and k == "intermediate_size"))
+            reasons += [f"{k} is missing from the config" for k in required if k not in tc]
             rope = tc.get("rope_parameters")
             theta = rope.get("rope_theta") if isinstance(rope, dict) else tc.get("rope_theta")
             if not _number(theta) or theta <= 0:
@@ -345,7 +357,7 @@ def classify(repo, revision, files: dict, *, capabilities=None, dev_config=None,
             if "layer_types" in tc and (not isinstance(layers, list) or any(x not in LAYER_KINDS for x in layers)
                                          or (n_layers and len(layers) != n_layers)):
                 reasons.append(f"layer_types must list one of {', '.join(LAYER_KINDS)} for each of the num_hidden_layers layers")
-            moe = _moe_layers(tc, n_layers, reasons)
+            moe = _moe_layers(tc, n_layers, reasons, mtype in QWEN4_MOE_TYPES)
             if moe:
                 reasons.append(f"mixture-of-experts layers ({len(moe)} of {n_layers}); the Qwen4 package serves dense layers only")
             ple = tc.get("ple_layer_ids")

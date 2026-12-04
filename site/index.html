@@ -166,7 +166,7 @@
   <span class="brand">tt-orchard</span>
   <div class="links">
     <a href="#watch">Watch a run</a><a href="#sorting">Sorting</a><a href="#screens">The page</a><a href="#time">Time</a>
-    <a href="#bench">Measured</a><a href="#stories">Stories</a><a href="#stops">Stops</a><a href="#direction">Now</a><a href="#install">Install</a>
+    <a href="#bench">Measured</a><a href="#stories">Stories</a><a href="#stops">Stops</a><a href="#new">New</a><a href="#direction">Now</a><a href="#install">Install</a>
     <a class="gh" href="https://github.com/tsingletaryTT/tt-orchard">GitHub</a>
   </div>
 </nav>
@@ -246,7 +246,7 @@
   <div class="label">What we brought up, in the order of what each model taught the tool</div>
   <h2>From a harness built around one model to a 35-line patch</h2>
   <p class="sub">The first models each needed a large piece of new harness work to get past a stop. The later ones needed small changes, because the earlier work was already there. Each story gives what stopped the model, what was built or changed, the measured result with its limits, and what the next model got because of it. Pull request sizes are added lines including tests. Every figure comes from the run log linked under each story.</p>
-  <nav class="prog" aria-label="The progression, from large changes to small ones"><a href="#m-hemmingway"><i>1</i><b>Hemmingway-1</b><span>the supervisor</span></a><a href="#m-clef"><i>2</i><b>Clef</b><span>a class</span></a><a href="#m-rag-gate"><i>3</i><b>RAG-Gate</b><span>environment checks</span></a><a href="#m-pi"><i>4</i><b>bytkim pi</b><span>a preflight bug</span></a><a href="#m-arex"><i>5</i><b>AREX-2</b><span>a measured trial</span></a><a href="#m-cjk"><i>6</i><b>CJK-Trim</b><span>a small class</span></a><a href="#m-coder"><i>7</i><b>Coder-Next</b><span>no supervisor change</span></a><a href="#m-audio"><i>8</i><b>Stable Audio 3</b><span>a new pipeline</span></a><a href="#m-granite"><i>9</i><b>Granite-4.0-H</b><span>coder-written kernels</span></a><a href="#m-minicpm"><i>10</i><b>MiniCPM3-4B</b><span>no new kernel</span></a><a href="#m-qwen35"><i>11</i><b>Qwen3.5-35B</b><span>a 35-line patch</span></a><a href="#m-acestep"><i>12</i><b>ACE-Step 1.5</b><span>a second audio model</span></a><a href="#m-olmo"><i>13</i><b>Olmo-Hybrid-7B</b><span>the full-port path</span></a><a href="#m-berkelium"><i>14</i><b>Berkelium</b><span>a two-chip package</span></a></nav>
+  <nav class="prog" aria-label="The progression, from large changes to small ones"><a href="#m-hemmingway"><i>1</i><b>Hemmingway-1</b><span>the supervisor</span></a><a href="#m-clef"><i>2</i><b>Clef</b><span>a class</span></a><a href="#m-rag-gate"><i>3</i><b>RAG-Gate</b><span>environment checks</span></a><a href="#m-pi"><i>4</i><b>bytkim pi</b><span>a preflight bug</span></a><a href="#m-arex"><i>5</i><b>AREX-2</b><span>a measured trial</span></a><a href="#m-cjk"><i>6</i><b>CJK-Trim</b><span>a small class</span></a><a href="#m-coder"><i>7</i><b>Coder-Next</b><span>no supervisor change</span></a><a href="#m-audio"><i>8</i><b>Stable Audio 3</b><span>a new pipeline</span></a><a href="#m-granite"><i>9</i><b>Granite-4.0-H</b><span>coder-written kernels</span></a><a href="#m-minicpm"><i>10</i><b>MiniCPM3-4B</b><span>no new kernel</span></a><a href="#m-qwen35"><i>11</i><b>Qwen3.5-35B</b><span>a 35-line patch</span></a><a href="#m-acestep"><i>12</i><b>ACE-Step 1.5</b><span>a second audio model</span></a><a href="#m-olmo"><i>13</i><b>Olmo-Hybrid-7B</b><span>the full-port path</span></a><a href="#m-berkelium"><i>14</i><b>Berkelium</b><span>a two-chip package</span></a><a href="#m-aion"><i>15</i><b>Aion</b><span>a generated port</span></a></nav>
   <div class="stories">
     <article class="story" id="m-hemmingway">
       <div class="shead"><span class="num">1</span><h3><span class="m">Altworld/Hemmingway-1</span></h3><span class="tag">the supervisor itself</span></div>
@@ -403,6 +403,17 @@
       </div>
       <p class="logs"><a href="https://github.com/tsingletaryTT/tt-orchard/blob/main/docs/run-logs/2026-11-08-berkelium-2chip-package.md">Package and benchmark</a></p>
     </article>
+    <article class="story" id="m-aion">
+      <div class="shead"><span class="num">15</span><h3><span class="m">microsoft/Aion-1.0-Instruct-2.3B</span></h3><span class="tag">a generated port and a cached decode</span></div>
+      <p class="what">A dense 2.3B model with sliding-window layers, per-layer rotary tables and its own code. 21 to 24 November.</p>
+      <div class="rows">
+        <div><b>What stopped it</b><p>The second run blocked at stage 5: the passkey answer repeated the filler sentence at 8,192 tokens. The generator had read the layer-keyed rope block as one flat block (theta 10000.0 where the config gives 32000) and ignored the sliding window of 21 of the 28 layers (issue 790). Stages 3 and 4 passed, but the port places every weight on every chip, so those passes only show that a four-chip mesh opens and returns the same answers (issue 793).</p></div>
+        <div><b>What we built or changed</b><p>The generator follows the per-layer-type rope blocks and the window. The stage records and the card say what stages 3 and 4 tested and nothing more. A cached decode for the port of a standard decoder (issue 805), and a loader that copies each tensor out of the memory map, because the first cached run hung 32 minutes in <code>ttnn.from_torch</code> (issue 813).</p></div>
+        <div><b>Result</b><p>Run 3 passed stages 0 to 6 and 8 (stage 7 is skipped for a full port): stage 2 took 65 s, top-1 agreement was 0.96875 over 32 tokens, and the passkey was answered at 256 and 8,192 tokens. Packaged by hand: teacher-forced top-1 agreement 0.9857 (757 of 768 positions), warm decode median 11.34 tok/s over 15 runs, passkey found at 343, 2,303 and 7,583 prompt tokens. One bar missed by the letter (the water formula came back as <code>H₂O</code>); the operator waived it and the card says so. Published as <a href="https://huggingface.co/episod/aion-1.0-instruct-2.3b-blackhole">episod/aion-1.0-instruct-2.3b-blackhole</a>. The cached decode, run once on a two-chip mesh from a port regenerated on <code>main</code>, gave the same 24 greedy tokens as the whole-sequence port and took decode on a 238-token prompt from 0.77 to 6.40 tok/s. The published package is the whole-sequence port.</p></div>
+        <div><b>What the next model got</b><p>Per-layer rope and window handling in the generator, labels that say what a generated port's stage 3 and 4 passes mean, and a cached decode that standard decoders use.</p></div>
+      </div>
+      <p class="logs"><a href="https://github.com/tsingletaryTT/tt-orchard/blob/main/docs/run-logs/2026-11-22-aion-can.md">Package and benchmark</a> · <a href="https://github.com/tsingletaryTT/tt-orchard/blob/main/docs/run-logs/2026-11-24-aion-cached-decode-chip-run.md">Cached decode on a chip</a></p>
+    </article>
   </div>
 </section>
 
@@ -418,6 +429,21 @@
   </div>
   </section>
 
+<section class="section edge" id="new">
+  <div class="label">13 November to 3 December 2026</div>
+  <h2>What changed in three weeks</h2>
+  <p class="sub">Pull requests 766 to 897 merged between 13 November and 2 December. The project log and the run logs in <code>docs/</code> hold the numbers; each item here names where to look.</p>
+  <ul class="limits">
+    <li>Generated ports can keep their key-value state. On a two-chip mesh the cached decode of an Aion port gave the same 24 tokens and took decode on a 238-token prompt from 0.77 to 6.40 tok/s (one run per cell).</li>
+    <li>Aion-1.0-Instruct-2.3B was published on 23 November (story 15). Its port was written by the generator, and the package is the whole-sequence port.</li>
+    <li><code>tt-orchard tier-plan</code> says where a mixture-of-experts model's experts could go on 1, 2 or 4 chips from its config alone, and reads a measured expert-use skew. <code>tt-orchard first-start</code> reads a package's card for disk, host memory, pinned memory and start time before a download. Hy4-flash is a known family in both.</li>
+    <li>Voxtral Mini 3B and Voxtral 4B TTS are known speech models. <code>tt-orchard speech-check</code> ran against both published bundles on chips; the Mini transcribed three clips with word error 0.00 against the reference. The supervisor's speech route has not run on a chip.</li>
+    <li><code>tt-orchard profile-read</code> summarises a report folder with no board, and <code>tt-orchard updates</code> reports the host stack. The CPU reference environment moved to transformers 5.24.0.</li>
+    <li>The command runner refuses a recursive search that starts outside the run directory and the read-only places the run names (the checkout, model caches, named inputs and operator-set read roots), the role-fit test says what it did not check, and a served model is checked against the chips it was leased. The test suite has a fast selector (<code>docs/test-tiers.md</code>); about 32,000 tests, 31,910 in the last full run on 23 November.</li>
+    <li>On 3 December transformers merged Qwen4 into its main branch. No release has it and the checkpoint is not public, so the Qwen4 work here still rests on a test checkpoint.</li>
+  </ul>
+</section>
+
 <section class="section edge" id="direction">
   <div class="label">Where the tool is now</div>
   <h2>What is automatic, what still needs a person</h2>
@@ -430,15 +456,15 @@
       <li>Retries for stops that clear on their own, and a stop with a stated reason for the rest.</li>
       <li>A down outside helper no longer stops a run: after two failed connections the run goes on without help and probes again every five minutes. On 2026-11-09 the helper's network went away and this was the case that prompted it.</li>
       <li>Stage 1 loads a model that ships its own code, after removing credential-like environment variables, going offline and writing the hash of every Python file to an audit file. It is an audit trail and not a sandbox.</li>
-      <li>A release-day check for a new Qwen release (<code>tt-orchard drop-check</code>, with a watcher, <code>drop-watch</code>) says which route a bring-up takes from the release's config and the bundle's declared capabilities, before any weight file is read. It has been run on a Qwen4-shaped test checkpoint and on fakes. No Qwen4 release exists yet.</li>
-      <li>For a Qwen4-shaped model, <code>--thin-port</code> has the generator write the whole port (gated delta net, sparse attention, PLE block, hyper-connections, and a MoE block that splits the experts over the chips in bfp4 or bfp8). The tiny Qwen4 MoE rehearsal passes stages 0 to 6 and 8 on 2 and 4 chips this way. <code>tt-orchard plan</code> says how many chips a checkpoint needs before any download, and stage 2 reports a fidelity score, near-tie disagreements and a prefill against decode check next to top-1 agreement.</li>
+      <li>A release-day check for a new Qwen release (<code>tt-orchard drop-check</code>, with a watcher, <code>drop-watch</code>) says which route a bring-up takes from the release's config and the bundle's declared capabilities, before any weight file is read. It has been run on a Qwen4-shaped test checkpoint and on fakes. On 2026-12-03 transformers merged Qwen4 into its main branch (not in a release; the latest release is 5.25.1), and the config comments call the checkpoint not public, so no real Qwen4 config has been checked.</li>
+      <li>For a Qwen4-shaped model, <code>--thin-port</code> has the generator write the whole port (gated delta net, sparse attention, PLE block, hyper-connections, and a MoE block that splits the experts over the chips in bfp4 or bfp8). The tiny Qwen4 MoE rehearsal passes stages 0 to 6 and 8 on 2 and 4 chips this way. <code>tt-orchard plan</code> and, for mixture-of-experts models, <code>tt-orchard tier-plan</code> say how many chips a checkpoint needs and where its experts would go before any download, <code>tt-orchard first-start</code> reads a package's card for disk, host memory and start time, and stage 2 reports a fidelity score, near-tie disagreements and a prefill against decode check next to top-1 agreement.</li>
       <li>A review bundle and, on request, a package with its card, checked against its files.</li>
     </ul></div>
     <div class="card"><h3>Needs a person or new code</h3><ul>
-      <li>The real Qwen4 size. The generated port has not run at 512 experts per layer on four chips, a generated port decodes by running the whole sequence again until the cached decode (issue 759) merges, and by our estimate the generated port needs about 95 ms per token where upstream's Flash-Next port takes 26 ms (the generated one issues about 9,500 small ops per token). Until then the published ports are the speed reference.</li>
+      <li>The real Qwen4 size. The generated port has not run at 512 experts per layer on four chips, a generated port decodes from kept state only for the composed Qwen4 family (issue 759) and for standard decoders (issue 805, run once on a two-chip mesh for Aion); every other generated port runs the whole sequence again for each token. By our estimate the generated port needs about 95 ms per token where upstream's Flash-Next port takes 26 ms (the generated one issues about 9,500 small ops per token). Until then the published ports are the speed reference.</li>
       <li>Publishing. The harness never uploads anything.</li>
-      <li>Any model whose class is <code>full-port</code> or <code>unknown</code>. For class <code>full-port</code> the run pauses before stage 2 unless it was started with the full-port flag. A class <code>unknown</code> still stops for a person. Two full-port models have gone through stages 2 to 6 with an outside helper writing the repairs. A person started and restarted both runs, and the coder alone has not written a passing port.</li>
-      <li>New code is written by hand with the tools: the op inventory, the kernel probe and its ladder, the decode floor, the hazard scan, the first-divergence probe, the measured noise floor, <code>fusion-candidates</code>, and the pinned tt-lang pair. <code>tt-orchard updates</code> reports when the coder, tt-lang or tt-metal have newer versions.</li>
+      <li>Any model whose class is <code>full-port</code> or <code>unknown</code>. For class <code>full-port</code> the run pauses before stage 2 unless it was started with the full-port flag. A class <code>unknown</code> still stops for a person. Olmo-Hybrid-7B went through stages 2 to 6 with an outside helper writing the repairs, and a person started and restarted that run. Aion-1.0-Instruct-2.3B passed stages 0 to 6 and 8 with a port the generator wrote. The coder alone has not written a passing port.</li>
+      <li>New code is written by hand with the tools: the op inventory, the kernel probe and its ladder, the decode floor, the hazard scan, the first-divergence probe, the measured noise floor, <code>fusion-candidates</code>, and the pinned tt-lang pair. <code>tt-orchard updates</code> reports when the coder, tt-lang, tt-metal or the host stack (SFPI, kernel driver, firmware) have newer versions.</li>
       <li>Disk space, and a restart after a power event, though each now has a preflight row or a block message.</li>
     </ul></div>
   </div>
@@ -449,7 +475,7 @@
     <li>A full-port model is packaged by hand, because stage 7 builds a package only on the weights-only path. Served speeds for Olmo-Hybrid-7B ran from 2.2 to 12.3 tok/s with the host's load, and its bundle takes one request at a time.</li>
     <li>Stable Audio 3 has its text encoder on the host, and nobody listened to the clips. Agreement is measured against a CPU reference on a single prompt or a small set.</li>
     <li>Qwen3.8-27B-QSA passed stages 0 to 4 on four chips and its serving matched the reference on 80 of 80 corpus positions, then stopped at stage 5 because a thinking model's passkey replies were cut at the answer limit (fixed in PR 652). The port does not use the sparse-attention indexer tensors, and every agreement prompt is shorter than the indexer's 2,048-token budget, so the indexer was not shown working (issue 638).</li>
-    <li>The coder alone has not written a passing full-port stage 2 port. An audition of another Qwen3.8-27B bundle as the coder against Qwen3-Coder-Next is under way (issue 510); no results are claimed here.</li>
+    <li>The coder alone has not written a passing full-port stage 2 port. The setup script still defaults to Qwen3-Coder-Next. A role-fit run of 2026-12-01 on a loaded Qwen3.8-27B bundle gave format 50 of 50 and no repeated failure over nine failure turns, but it was not repeated after a review found some failure turns had been replayed without their prompt (issue 889 proposes the comparison with Hy4-flash).</li>
     <li>The automatic graft trial has not run on hardware. The 4-chip fabric timeout seen in three runs was cleared by a reset each time, and its cause was never isolated.</li>
     <li>Speeds are medians on a shared host. The Granite, MiniCPM3, Qwen3.5-35B-A3B and ACE-Step packages are published; their numbers are in their cards.</li>
   </ul>
