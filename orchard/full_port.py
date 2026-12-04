@@ -35,7 +35,7 @@ import os
 import re
 from pathlib import Path
 
-from orchard import boundedwalk, hazards, safeio, ttnn_calls
+from orchard import boundedwalk, hazards, residency, safeio, ttnn_calls
 from orchard.defaults import SWAP_MIN_TOKENS, SWAP_TOP1_MIN
 
 RECORD_SCHEMA = "orchard-port-check/1"
@@ -70,6 +70,26 @@ CHEAT_MD_NAME = "cheat_sheet.md"      # the rendered sheet the coder reads
 IDIOMS_SOURCE = TEMPLATE.parent / "example_decoder_idioms.md"      # idioms from a port that passed the check (helper-vs-coder); advice, not code to copy
 IDIOMS_NAME = "decoder_idioms.md"     # its name in the stage directory, next to the cheat sheet
 CONFIG_NAME = "port_check_config.json"
+HOST_LOOKUP_MAX = 4096          # tables the supervisor lists in the config for the host-share gate (the check refuses a longer list too)
+HOST_LOOKUP_NAME_MAX = 300      # characters of one table name in that list (the check's limit)
+
+
+def host_lookup_tables(snapshot) -> dict:
+    """{tensor name: shape} of the checkpoint's host lookup tables, for `host_lookup_tables` in the stage 2 check config (issue 917).
+
+    A host lookup table is a 2-D tensor under `ngram_embedding` that the residency policy files as an n-gram table (`ngram_ple`, kept in host memory by default):
+    the hashed n-gram embedding of the Qwen4 family, read by row and never multiplied. The check leaves a host tensor out of its host-share gate only when its name and
+    its shape are listed here, so what is listed comes from the checkpoint's own headers and not from the port. A snapshot whose headers cannot be read, one with
+    more tables than HOST_LOOKUP_MAX, and a table whose name is longer than the check accepts, give none (the gate then counts them as host weights)."""
+    try:
+        headers = residency.read_headers(snapshot)
+    except (residency.ResidencyError, OSError, ValueError, TypeError):
+        return {}
+    out = {}
+    for t in headers.tensors:
+        if len(t.shape) == 2 and len(t.name) <= HOST_LOOKUP_NAME_MAX and "ngram_embedding" in t.name.split(".") and residency.categorize(t.name, t.shape) == "ngram_ple":
+            out[t.name] = list(t.shape)
+    return out if len(out) <= HOST_LOOKUP_MAX else {}
 # The CPU run before the board (issue 697, `port_check.py --cpu N`): the torch stand-in of ttnn and the probes' gated delta rule it reads, as paths
 # under the orchard checkout, and their names next to the template. The template's CPU_TTNN and cpu_ttnn.py's GDN_NAME use the same names.
 CPU_TTNN_SOURCE = "orchard/skills/full-port-templates/cpu_ttnn.py"

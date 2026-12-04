@@ -5276,8 +5276,10 @@ class Supervisor:
         shipped = Path(self.paths.orchard_dir) / "orchard" / "skills" / "full-port-templates" / full_port.TEMPLATE_NAME
         safeio.atomic_write(stage_dir / full_port.TEMPLATE_NAME, safeio.read_bytes(shipped, max_bytes=RUN_JSON_MAX), mode=os.stat(shipped).st_mode & 0o777)   # replaces what stands there
         config = stage_dir / full_port.CONFIG_NAME
+        tables = full_port.host_lookup_tables(snapshot)          # the checkpoint's own n-gram row tables, left out of the host-share gate (issue 917)
         settings = {"model_snapshot": str(Path(snapshot).absolute()),
-                    **({"max_positions": self.port_check_positions} if self.port_check_positions != full_port.DEFAULT_POSITIONS else {})}
+                    **({"max_positions": self.port_check_positions} if self.port_check_positions != full_port.DEFAULT_POSITIONS else {}),
+                    **({"host_lookup_tables": tables} if tables else {})}
         _put(config, json.dumps(settings, indent=2) + "\n")
         # The coder's fixed-name tools (issue 505): the supervisor's file, put back each time, so an edit made during prepare is undone.
         tools = Path(self.paths.orchard_dir) / "orchard" / "skills" / "full-port-templates" / full_port.TOOLS_NAME

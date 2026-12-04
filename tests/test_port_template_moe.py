@@ -13,7 +13,8 @@ values with torch standing in for the device ops. It does not show that the asse
 (PCC 0.9998 or better, tiny and Flash widths) with the CPU router's indices, and the chain from the device router's output to the experts has not run.
 
 Checkpoint layout: the checkpoint stores experts one tensor per expert (`experts.<e>.gate_proj.weight`, `up_proj`, `down_proj`), as the tiny checkpoints and
-the real Flash-Next index do. The transformers module fuses them in memory; a checkpoint with fused expert tensors is refused."""
+the real Flash-Next index do. The transformers module fuses them in memory. The stacked layout of the released Qwen4-35B-A3B checkpoint
+(issue 917) is covered in tests/test_port_template_moe_stacked.py; a checkpoint that mixes the two layouts is refused."""
 from __future__ import annotations
 
 import copy
@@ -344,22 +345,36 @@ def _hf_block(seed):
     return config, block.eval()
 
 
-def _checkpoint(tmp_path, block, layers=(0, 2)):
-    """The tensors of the fixture, zeros or small random numbers, with the block's weights written under each layer in `layers` in the per-expert layout."""
+def _checkpoint(tmp_path, block, layers=(0, 2), stacked=False):
+    """The tensors of the fixture, zeros or small random numbers, with the block's weights written under each layer in `layers` in the per-expert layout.
+    With `stacked` the experts of every layer are written the way the released Qwen4 checkpoints store them (issue 917): `experts.gate_up_proj` [E, 2 * inter, hidden],
+    gate first, and `experts.down_proj` [E, hidden, inter], with the block's weights in `layers` and random numbers in the others."""
     from safetensors.torch import save_file
     weights = {}
     for t in _load("tiny-qwen4-moe-tensors.json"):
+        if stacked and ".mlp.experts." in t["name"]:
+            continue          # the per-expert tensors of every layer are replaced below
         weights[t["name"]] = (torch.zeros(t["shape"], dtype=torch.int64) if t["dtype"] != "BF16" else (0.1 * torch.randn(*t["shape"])).to(torch.bfloat16))
+    if stacked:
+        for layer in range(4):
+            p = f"model.layers.{layer}.mlp"
+            shapes = {"gate_up_proj": list(block.experts.gate_up_proj.shape), "down_proj": list(block.experts.down_proj.shape)}
+            for n, shape in shapes.items():
+                weights[f"{p}.experts.{n}"] = (0.1 * torch.randn(*shape)).to(torch.bfloat16)
     state = {k: v.detach().to(torch.bfloat16) for k, v in block.state_dict().items()}
     inter = block.experts.intermediate_dim
     for layer in layers:
         p = f"model.layers.{layer}.mlp"
         weights[f"{p}.gate.weight"] = state["gate.weight"].clone()
-        for e in range(block.experts.num_experts):
-            gate_up = state["experts.gate_up_proj"][e]
-            weights[f"{p}.experts.{e}.gate_proj.weight"] = gate_up[:inter].clone()
-            weights[f"{p}.experts.{e}.up_proj.weight"] = gate_up[inter:].clone()
-            weights[f"{p}.experts.{e}.down_proj.weight"] = state["experts.down_proj"][e].clone()
+        if stacked:
+            weights[f"{p}.experts.gate_up_proj"] = state["experts.gate_up_proj"].clone()
+            weights[f"{p}.experts.down_proj"] = state["experts.down_proj"].clone()
+        else:
+            for e in range(block.experts.num_experts):
+                gate_up = state["experts.gate_up_proj"][e]
+                weights[f"{p}.experts.{e}.gate_proj.weight"] = gate_up[:inter].clone()
+                weights[f"{p}.experts.{e}.up_proj.weight"] = gate_up[inter:].clone()
+                weights[f"{p}.experts.{e}.down_proj.weight"] = state["experts.down_proj"][e].clone()
         for n in ("gate_proj", "up_proj", "down_proj"):
             weights[f"{p}.shared_expert.{n}.weight"] = state[f"shared_expert.{n}.weight"].clone()
         weights[f"{p}.shared_expert_gate.weight"] = state["shared_expert_gate.weight"].clone()
