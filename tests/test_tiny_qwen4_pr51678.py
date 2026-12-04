@@ -374,7 +374,7 @@ def _snapshot(tmp_path, long_prompt=480, budget=8, manifest=True, last_len=None)
     return snap
 
 
-def test_a_reference_refresh_enforces_the_long_prompt_bound_with_the_requested_n_new(tmp_path, capsys):
+def test_a_reference_refresh_enforces_the_long_prompt_bound_with_the_requested_n_new(no_stack, tmp_path, capsys):
     """Copilot, round 2, finding 1. A snapshot made with --long-prompt 480 --n-new 8 fits 512 positions; refreshing it with --n-new 40 does not."""
     snap = _snapshot(tmp_path)
     assert mk.reference_only(snap, n_new=40) == 2
@@ -383,18 +383,28 @@ def test_a_reference_refresh_enforces_the_long_prompt_bound_with_the_requested_n
     assert not (snap / "reference").exists()
 
 
-def test_a_reference_refresh_refuses_a_stored_long_prompt_that_is_not_in_the_prompts(tmp_path, capsys):
+def test_a_reference_refresh_refuses_a_stored_long_prompt_that_is_not_in_the_prompts(no_stack, tmp_path, capsys):
     """The manifest says the long prompt has 480 ids; the last prompt has 300. The rule would be checking a prompt that is not there."""
     snap = _snapshot(tmp_path, long_prompt=480, last_len=300)
     assert mk.reference_only(snap, n_new=8) == 2
     assert "480" in capsys.readouterr().err and not (snap / "reference").exists()
 
 
-def test_a_manifest_that_cannot_be_read_stops_a_refresh_with_exit_2_and_no_traceback(tmp_path, capsys):
+def test_a_manifest_that_cannot_be_read_stops_a_refresh_with_exit_2_and_no_traceback(no_stack, tmp_path, capsys):
     snap = _snapshot(tmp_path)
     (snap / "tiny-qwen4-manifest.json").write_text("{not json")
     assert mk.reference_only(snap, n_new=8) == 2
     assert "manifest" in capsys.readouterr().err
+
+
+@pytest.fixture
+def no_stack(monkeypatch):
+    """Stand-ins for everything in `make` that needs torch or transformers (the stack import, the size estimate, the weights, the version
+    stamp), so the status and manifest tests run in an interpreter with neither (Copilot, round 3, finding 3)."""
+    monkeypatch.setattr(mk, "import_stack", lambda: (None, None))
+    monkeypatch.setattr(mk, "estimate_bytes", lambda *a, **k: {"weights": 1, "tokenizer": 0, "total": 2, "parameters": 3})
+    monkeypatch.setattr(mk, "write_weights", lambda torch, transformers, cfg, seed, out, scale: (out / "model.safetensors").write_bytes(b"stub"))
+    monkeypatch.setattr(mk, "stack_versions", lambda: {"torch": "stub", "transformers": "stub"})
 
 
 def _make_with_reference(monkeypatch, tmp_path, fake):
@@ -403,7 +413,7 @@ def _make_with_reference(monkeypatch, tmp_path, fake):
     return out, lambda: mk.make(out, "dense", 3, 4, tokenizer=False, reference=True, weight_scale=1.0, n_new=8, long_prompt=None)
 
 
-def test_the_manifest_exists_before_the_reference_runs_and_says_it_is_pending(monkeypatch, tmp_path):
+def test_the_manifest_exists_before_the_reference_runs_and_says_it_is_pending(no_stack, monkeypatch, tmp_path):
     """Copilot, round 2, finding 2."""
     seen = {}
 
@@ -416,7 +426,7 @@ def test_the_manifest_exists_before_the_reference_runs_and_says_it_is_pending(mo
     assert json.loads((out / "tiny-qwen4-manifest.json").read_text())["status"] == "complete"
 
 
-def test_a_refused_reference_leaves_a_manifest_that_says_refused_and_keeps_the_long_prompt(monkeypatch, tmp_path):
+def test_a_refused_reference_leaves_a_manifest_that_says_refused_and_keeps_the_long_prompt(no_stack, monkeypatch, tmp_path):
     def fake(snapshot, prompts, out_dir, **kw):
         raise mk.ReferenceRefused("the long prompt did not exercise the indexer")
     out, go = _make_with_reference(monkeypatch, tmp_path, fake)
@@ -426,7 +436,7 @@ def test_a_refused_reference_leaves_a_manifest_that_says_refused_and_keeps_the_l
     assert man["status"] == "reference_refused" and man["long_prompt"] == 40 and "did not exercise" in man["reference_error"]
 
 
-def test_a_crash_during_the_reference_leaves_a_pending_manifest(monkeypatch, tmp_path):
+def test_a_crash_during_the_reference_leaves_a_pending_manifest(no_stack, monkeypatch, tmp_path):
     def fake(snapshot, prompts, out_dir, **kw):
         raise RuntimeError("killed")
     out, go = _make_with_reference(monkeypatch, tmp_path, fake)
@@ -435,7 +445,7 @@ def test_a_crash_during_the_reference_leaves_a_pending_manifest(monkeypatch, tmp
     assert json.loads((out / "tiny-qwen4-manifest.json").read_text())["status"] == "reference_pending"
 
 
-def test_a_checkpoint_without_a_reference_says_checkpoint_only(tmp_path):
+def test_a_checkpoint_without_a_reference_says_checkpoint_only(no_stack, tmp_path):
     out = tmp_path / "bare"
     assert mk.make(out, "dense", 3, 4, tokenizer=False, reference=False, weight_scale=1.0) == 0
     assert json.loads((out / "tiny-qwen4-manifest.json").read_text())["status"] == "checkpoint_only"
@@ -453,3 +463,65 @@ def test_a_retry_after_a_refused_reference_keeps_the_indexer_rule(tmp_path):
     retry = run_cli("--reference-only", out, "--n-new", 8)
     assert retry.returncode == 3 and "did not exercise the indexer" in retry.stderr, retry.stderr[-600:]
     assert json.loads((out / "tiny-qwen4-manifest.json").read_text())["status"] == "reference_refused"
+
+
+def _snapshot_with_reference(tmp_path, status="complete"):
+    snap = _snapshot(tmp_path, long_prompt=480)
+    ref = snap / "reference"
+    ref.mkdir()
+    for name in mk.REFERENCE_FILES:
+        (ref / name).write_text(json.dumps({"complete": True, "from": "the earlier run"}))
+    man = json.loads((snap / "tiny-qwen4-manifest.json").read_text())
+    man["status"] = status
+    (snap / "tiny-qwen4-manifest.json").write_text(json.dumps(man))
+    return snap
+
+
+def _status(snap):
+    return json.loads((snap / "tiny-qwen4-manifest.json").read_text())["status"]
+
+
+def test_a_rejected_refresh_sets_the_earlier_reference_aside_so_nothing_current_looking_remains(no_stack, tmp_path):
+    """Copilot, round 3, finding 1. Refreshing with --n-new 40 is refused (exit 2) before the reference runs; the files of the earlier
+    successful run used to stay and still say complete."""
+    snap = _snapshot_with_reference(tmp_path)
+    assert mk.reference_only(snap, n_new=40) == 2
+    assert [n for n in mk.REFERENCE_FILES if (snap / "reference" / n).exists()] == []
+    kept = snap / "reference.previous"
+    assert sorted(p.name for p in kept.iterdir()) == sorted(mk.REFERENCE_FILES)           # the evidence is kept
+    assert json.loads((kept / "generated-ids.json").read_text())["from"] == "the earlier run"
+    assert _status(snap) == "reference_refused"
+
+
+def test_a_second_refresh_replaces_the_previous_generation_and_does_not_nest_it(no_stack, tmp_path, monkeypatch):
+    snap = _snapshot_with_reference(tmp_path)
+    assert mk.reference_only(snap, n_new=40) == 2
+    for name in mk.REFERENCE_FILES:                                     # a newer run's files appear, then another rejected refresh
+        (snap / "reference").mkdir(exist_ok=True)
+        (snap / "reference" / name).write_text(json.dumps({"complete": True, "from": "the later run"}))
+    assert mk.reference_only(snap, n_new=40) == 2
+    assert json.loads((snap / "reference.previous" / "generated-ids.json").read_text())["from"] == "the later run"
+    assert not (snap / "reference.previous" / "reference.previous").exists()
+
+
+def test_a_refresh_marks_the_manifest_pending_before_it_starts_and_a_crash_leaves_it_so(no_stack, tmp_path, monkeypatch):
+    """Copilot, round 3, finding 2. The status said complete from the earlier run while the refresh was under way."""
+    snap = _snapshot_with_reference(tmp_path)
+    seen = {}
+
+    def crash(snapshot, prompts, out_dir, **kw):
+        seen["status_at_start"] = _status(snapshot)
+        seen["reference_files_at_start"] = [n for n in mk.REFERENCE_FILES if (out_dir / n).exists()]
+        raise RuntimeError("killed")
+    monkeypatch.setattr(mk, "run_reference", crash)
+    with pytest.raises(RuntimeError):
+        mk.reference_only(snap, n_new=8)
+    assert seen == {"status_at_start": "reference_pending", "reference_files_at_start": []}
+    assert _status(snap) == "reference_pending"
+
+
+def test_a_refresh_that_succeeds_ends_complete(no_stack, tmp_path, monkeypatch):
+    snap = _snapshot_with_reference(tmp_path)
+    monkeypatch.setattr(mk, "run_reference", lambda *a, **k: {})
+    assert mk.reference_only(snap, n_new=8) == 0
+    assert _status(snap) == "complete"

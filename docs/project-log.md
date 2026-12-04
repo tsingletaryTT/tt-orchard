@@ -6434,3 +6434,5 @@ Review of PR 906 (Copilot, three findings, all real). (1) The Hy4-flash first-st
 
 - Review of PR 912, round 2 (Copilot, two findings, both real). `--reference-only` now runs the long-prompt checks of `make` (the stored prompt is the last prompt, above twice the budget, within the positions with the requested `--n-new`) and the indexer rule, and the manifest is written before the reference with a `status` (`reference_pending`, `reference_refused`, `complete`, `checkpoint_only`), so a refused or crashed run leaves a record and a retry keeps the long prompt. Six mutations each turned a test red.
 
+- Review of PR 912, round 3 (Copilot, three findings, all real). `--reference-only` sets the earlier reference aside (`reference.previous`) and marks the manifest `reference_pending` before it validates or runs, and `reference_refused` when the validation refuses; the status tests stub the torch-dependent parts and pass in a pytest-only venv (44 passed, 10 skipped). Six mutations each turned a test red.
+

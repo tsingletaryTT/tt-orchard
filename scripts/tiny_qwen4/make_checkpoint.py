@@ -631,14 +631,20 @@ def run_reference(snapshot: Path, prompts: list[list[int]], out_dir: Path, *, n_
 
 # ---- the manifest and the driver ------------------------------------------------------------------------------------
 
+def stack_versions() -> dict:
+    """The torch and transformers versions the manifest records."""
+    import torch
+    import transformers
+    return {"torch": torch.__version__, "transformers": transformers.__version__}
+
+
 def write_manifest(out: Path, cfg: dict, variant: str, seed: int, layers: int, weight_scale: float, *, width: str = "tiny",
                    overrides: dict | None = None, estimate: dict | None = None, long_prompt: int | None = None,
                    status: str = "complete", reference_error: str | None = None) -> dict:
     """`status` says how far the run got: `reference_pending` (written before the reference runs, so a crash leaves it), `reference_refused`
     (with `reference_error`), `complete`, or `checkpoint_only` (no reference was requested). `size` holds the estimate made before the write (null when a snapshot made before the estimate existed is refreshed) and the
     bytes on disk now: the weights file, and every file except this manifest."""
-    import torch
-    import transformers
+    versions = stack_versions()
     paths = [p for p in sorted(out.rglob("*")) if p.is_file() and p.name != "tiny-qwen4-manifest.json"]
     files = {str(p.relative_to(out)): sha256(p) for p in paths}
     weights = out / "model.safetensors"
@@ -648,8 +654,8 @@ def write_manifest(out: Path, cfg: dict, variant: str, seed: int, layers: int, w
     manifest = {"provisional": "built from public readings of an unreleased model; random weights", "variant": variant, "seed": seed,
                 "family": family_of(cfg), "long_prompt": long_prompt, "status": status, "reference_error": reference_error, "layers": layers, "weight_scale": weight_scale, "width": width, "overrides": dict(overrides or {}), "size": size,
                 "dimensions": cfg,
-                "shim_sha256": sha256(TEMPLATES / "qwen4_dense.py"), "torch": torch.__version__,
-                "transformers": transformers.__version__, "python": platform.python_version(), "files": files}
+                "shim_sha256": sha256(TEMPLATES / "qwen4_dense.py"), "torch": versions["torch"],
+                "transformers": versions["transformers"], "python": platform.python_version(), "files": files}
     write_json(out / "tiny-qwen4-manifest.json", manifest)
     return manifest
 
@@ -709,14 +715,34 @@ def snapshot_long_prompt(snapshot: Path, n_new: int):
     return long_prompt
 
 
+def set_aside_reference(snapshot: Path) -> list[str]:
+    """Move the files of an earlier reference run into `reference.previous` (one generation: an older `reference.previous` is replaced), so
+    that no reference that looks current is left while a refresh is validated or runs, and the earlier evidence is kept. Returns the names
+    moved."""
+    ref = snapshot / "reference"
+    names = [n for n in REFERENCE_FILES if (ref / n).is_file()]
+    if names:
+        old = snapshot / "reference.previous"
+        shutil.rmtree(old, ignore_errors=True)
+        old.mkdir()
+        for n in names:
+            os.replace(ref / n, old / n)
+    return names
+
+
 def reference_only(snapshot: Path, n_new: int = N_NEW) -> int:
     snapshot = Path(snapshot).resolve()
     prompts_path = snapshot / "prompts.json"
     if not prompts_path.is_file():
         return refuse(f"{prompts_path} is missing", 2)
+    # Before anything is validated or loaded: the earlier reference is set aside and the manifest stops saying `complete`. A refusal, a
+    # crash or a kill from here on leaves no reference that looks current and a status that says the refresh did not finish.
+    set_aside_reference(snapshot)
+    mark_manifest(snapshot, "reference_pending")
     try:
         long_prompt = snapshot_long_prompt(snapshot, n_new)         # the bounds check of `make`, on every path
     except ValueError as exc:
+        mark_manifest(snapshot, "reference_refused", str(exc))
         return refuse(str(exc), 2)
     try:
         run_reference(snapshot, json.loads(prompts_path.read_text())["prompts"], snapshot / "reference", n_new=n_new, long_prompt=long_prompt)
@@ -726,6 +752,15 @@ def reference_only(snapshot: Path, n_new: int = N_NEW) -> int:
     refresh_manifest(snapshot)
     say(f"wrote {snapshot / 'reference'} and refreshed the manifest")
     return 0
+
+
+def mark_manifest(snapshot: Path, status: str, error: str | None = None) -> None:
+    """refresh_manifest, except that a config or manifest that cannot be read leaves the manifest as it is (the validation that follows
+    refuses such a snapshot and says why)."""
+    try:
+        refresh_manifest(snapshot, status=status, reference_error=error[:2000] if error else None)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
 
 
 def refresh_manifest(snapshot: Path, status: str = "complete", reference_error: str | None = None) -> dict:
