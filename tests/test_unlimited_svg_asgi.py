@@ -1609,3 +1609,136 @@ def test_a_model_name_that_is_not_this_one_is_ignored_and_the_reply_says_so(serv
     assert s == 200 and any("model" in n and "gpt-4o" in n for n in r["notes"])
     s, _, r = chat(ask(model=S.MODEL_ID))
     assert s == 200 and not any("model" in n for n in r.get("notes", []))
+
+
+# ---- device clean-up on the start-up and shutdown paths (review of PR 913, round 11) -----------------------------------------------------
+
+def _startup_dir(tmp_path):
+    mdir = tmp_path / "m"
+    mdir.mkdir()
+    (mdir / "model-00001-of-000001.safetensors").write_bytes(b"")
+    byte_tokenizer().save(str(mdir / "tokenizer.json"))
+    (mdir / "config.json").write_text(json.dumps({"language_config": {"eos_token_id": 1}}))
+    return mdir
+
+
+def _fake_ttnn(monkeypatch, *, open_device=None, close_device=None):
+    import types
+    closed = []
+    fake = types.ModuleType("ttnn")
+    fake.open_device = open_device or (lambda device_id=0, **kw: "dev")
+
+    def close(dev):
+        closed.append(dev)
+        if close_device:
+            close_device(dev)
+    fake.close_device = close
+    monkeypatch.setitem(sys.modules, "ttnn", fake)
+    return closed
+
+
+class _Enc:
+    @staticmethod
+    def load(*a):
+        return "encoder"
+
+
+def _modules(monkeypatch, port):
+    monkeypatch.setattr(S, "_load_module", lambda name: types_ns(Encoder=_Enc) if name == "unlimited_svg_encoder" else types_ns(UnlimitedSVGPort=port))
+
+
+def test_a_failed_close_after_a_failed_port_build_does_not_hide_the_port_error(tmp_path, monkeypatch, capsys):
+    """The close ran inside the except block, so an error from `close_device` replaced the error that caused the failure."""
+    mdir = _startup_dir(tmp_path)
+
+    def bad_close(dev):
+        raise OSError("device busy on close")
+
+    def boom(*a, **k):
+        raise RuntimeError("weights did not fit")
+    closed = _fake_ttnn(monkeypatch, close_device=bad_close)
+    _modules(monkeypatch, boom)
+    S.STATE.clear()
+    with pytest.raises(RuntimeError, match="did not fit"):
+        S.startup(S.settings({"UNLIMITED_SVG_MODEL_DIR": str(mdir)}))
+    assert closed == ["dev"]
+    err = capsys.readouterr().err
+    assert "device busy on close" in err and "may still be open" in err
+    S.STATE.clear()
+
+
+def test_a_failure_after_the_port_is_built_closes_the_device(tmp_path, monkeypatch):
+    """The `ready` line is written after the port is built; a closed stdout (BrokenPipeError) there used to leave the chip open."""
+    mdir = _startup_dir(tmp_path)
+    closed = _fake_ttnn(monkeypatch)
+    _modules(monkeypatch, lambda *a, **k: object())
+
+    class Broken:
+        def write(self, *_):
+            raise BrokenPipeError("the reader has gone")
+
+        def flush(self):
+            raise BrokenPipeError("the reader has gone")
+    monkeypatch.setattr(sys, "stdout", Broken())
+    S.STATE.clear()
+    with pytest.raises(BrokenPipeError):
+        S.startup(S.settings({"UNLIMITED_SVG_MODEL_DIR": str(mdir)}))
+    assert closed == ["dev"]
+    assert "decoder" not in S.STATE, "a failed start-up left a decoder in STATE for a closed device"
+    S.STATE.clear()
+
+
+def test_a_device_that_will_not_open_has_nothing_to_close_and_its_error_reaches_the_caller(tmp_path, monkeypatch):
+    mdir = _startup_dir(tmp_path)
+
+    def refuse(device_id=0, **kw):
+        raise RuntimeError("trace region of 268435456 bytes refused")
+    closed = _fake_ttnn(monkeypatch, open_device=refuse)
+    _modules(monkeypatch, lambda *a, **k: object())
+    S.STATE.clear()
+    with pytest.raises(RuntimeError, match="trace region"):
+        S.startup(S.settings({"UNLIMITED_SVG_MODEL_DIR": str(mdir)}))
+    assert closed == []
+    S.STATE.clear()
+
+
+def _lifespan(monkeypatch, startup, *messages):
+    """Drive the lifespan with `startup` in place of the real one; returns what was sent as (type, message) pairs."""
+    monkeypatch.setattr(S, "startup", startup)
+
+    async def go():
+        inbox, sent = asyncio.Queue(), []
+
+        async def receive():
+            return await inbox.get()
+
+        async def send(msg):
+            sent.append((msg["type"], msg.get("message")))
+        life = asyncio.ensure_future(S.app({"type": "lifespan"}, receive, send))
+        for m in messages:
+            await inbox.put({"type": m})
+        await asyncio.wait_for(life, 15)
+        return sent
+    return run_in_own_loop(go)
+
+
+def test_a_failed_start_up_is_reported_as_failed_with_the_error_and_written_to_stderr(monkeypatch, capsys):
+    def fails(a):
+        raise RuntimeError("weights did not fit")
+    sent = _lifespan(monkeypatch, fails, "lifespan.startup")
+    assert [t for t, _ in sent] == ["lifespan.startup.failed"] and "weights did not fit" in sent[0][1] and "RuntimeError" in sent[0][1]
+    assert "start-up failed" in capsys.readouterr().err
+
+
+def test_a_device_that_fails_to_close_at_shutdown_is_reported_as_a_failed_shutdown_not_an_exception(monkeypatch, capsys):
+    """A raise from `close_device` used to escape the lifespan task: no shutdown message, a traceback in the server's own logs, and the slot released."""
+    def close():
+        raise OSError("device busy on close")
+    sent = _lifespan(monkeypatch, lambda a: close, "lifespan.startup", "lifespan.shutdown")
+    kinds = [t for t, _ in sent]
+    assert kinds == ["lifespan.startup.complete", "lifespan.shutdown.failed"], kinds
+    assert "device busy on close" in sent[1][1]
+    err = capsys.readouterr().err
+    assert "device busy on close" in err and "may still be open" in err
+    assert S.LOCK.acquire(blocking=False), "the slot was left held after a failed close"
+    S.LOCK.release()

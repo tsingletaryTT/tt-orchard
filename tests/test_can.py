@@ -3,6 +3,7 @@
 Most tests stage a real bundle with the installed `tt-model package-thin --out` (it opens no device and reaches no network) from a spec built
 in a temporary directory. They are skipped when `tt-model` is not installed. The boot check is tested against a small stand-in server, so no
 chip is used and nothing is installed."""
+import json
 import os
 import shutil
 import subprocess
@@ -732,3 +733,71 @@ def test_the_shipped_qwen35_card_declares_the_catalog_profile_and_meets_it():
     assert raw["can"]["card_profile"] == "catalog"
     card = (ROOT / raw["can"]["readme"]).read_text(encoding="utf-8")
     assert can.card_problems(card, raw["can"]["card_profile"]) == []
+
+
+# ---- no stale evidence (review of PR 913, round 11): an older boot-check.json never stands for a run that raised ----------------------------
+
+def _old_evidence(work):
+    work.mkdir(exist_ok=True)
+    (work / "boot-check.json").write_text('{"passed": true, "old": true}')
+    return work
+
+
+def test_an_error_that_is_not_an_oserror_after_readiness_writes_failed_evidence_over_an_older_pass(spec, tmp_path, monkeypatch):
+    import http.client
+    work = _old_evidence(tmp_path / "work")
+    real = can._http
+
+    def flaky(method, url, body=None, *, timeout=30.0):
+        if method == "POST":
+            raise http.client.IncompleteRead(b"par", 10)          # an HTTPException, which is not an OSError
+        return real(method, url, body, timeout=timeout)
+    monkeypatch.setattr(can, "_http", flaky)
+    ev = can.boot_check(fake_bundle(tmp_path), work, spec, install=False, health_timeout=30)
+    assert not ev["passed"] and not ev["checks"]["crash"]["ok"] and "IncompleteRead" in ev["checks"]["crash"]["detail"]
+    on_disk = json.loads((work / "boot-check.json").read_text())
+    assert on_disk["passed"] is False and "old" not in on_disk
+    assert json.loads((work / "boot-check.json.previous").read_text())["old"] is True
+
+
+def test_an_error_before_the_server_starts_writes_failed_evidence_over_an_older_pass(spec, tmp_path, monkeypatch):
+    work = _old_evidence(tmp_path / "work")
+
+    def no_port():
+        raise RuntimeError("no free port")
+    monkeypatch.setattr(can, "free_port", no_port)
+    ev = can.boot_check(fake_bundle(tmp_path), work, spec, install=False, health_timeout=30)
+    assert not ev["passed"] and "no free port" in ev["checks"]["crash"]["detail"]
+    assert json.loads((work / "boot-check.json").read_text())["passed"] is False
+
+
+def test_an_interrupted_boot_check_leaves_no_old_pass_at_the_evidence_path_and_still_stops_the_server(spec, tmp_path, monkeypatch):
+    work = _old_evidence(tmp_path / "work")
+    real, stopped = can._http, []
+
+    def interrupted(method, url, body=None, *, timeout=30.0):
+        if method == "POST":
+            raise KeyboardInterrupt()
+        return real(method, url, body, timeout=timeout)
+    real_stop = can._stop
+    monkeypatch.setattr(can, "_http", interrupted)
+    monkeypatch.setattr(can, "_stop", lambda proc: (stopped.append(proc.pid), real_stop(proc)))
+    with pytest.raises(KeyboardInterrupt):
+        can.boot_check(fake_bundle(tmp_path), work, spec, install=False, health_timeout=30)
+    assert not (work / "boot-check.json").exists(), "the older passing evidence was still at the evidence path"
+    assert json.loads((work / "boot-check.json.previous").read_text())["old"] is True and len(stopped) == 1
+
+
+def test_a_health_probe_that_raises_a_protocol_error_counts_as_not_ready_yet(spec, tmp_path, monkeypatch):
+    """A server that is still starting can drop the connection mid-reply (BadStatusLine); the wait must retry and keep the check going."""
+    import http.client
+    real, seen = can._http, []
+
+    def flaky(method, url, body=None, *, timeout=30.0):
+        if method == "GET" and url.endswith("/health") and not seen:
+            seen.append(1)
+            raise http.client.BadStatusLine("")
+        return real(method, url, body, timeout=timeout)
+    monkeypatch.setattr(can, "_http", flaky)
+    ev = can.boot_check(fake_bundle(tmp_path), tmp_path / "work", spec, install=False, health_timeout=60)
+    assert ev["passed"], ev

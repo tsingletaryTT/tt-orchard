@@ -10,6 +10,7 @@ Status: the host-router path of the port (host router, SDPA decode, bf16 experts
 | `fake_ttnn.py` | a torch stand-in for the ttnn calls the port makes, so its logic runs on the CPU | no |
 | `measure_memory.py` | host memory of the image path and the encoder for one image (resident peak per stage, peak tensor memory), float32 against bfloat16-first pixels; CPU only | no |
 | `hw_test.py` | prefill on a capture, per-layer comparison, 8 teacher-forced decode steps, one JSON result and a verdict | yes |
+| `results.py` | the result-file rule for `check_server.py`, `check_encoder.py` and `measure_memory.py`: an older `--out` is moved to `.previous` first, every way out writes `--out` (an error writes `crash`, exit 2), so a file there belongs to this run | no |
 | `interrupts.py` | Ctrl-C and SIGTERM as one interruption for the chip scripts: the result is written, marked `interrupted`, fails, and the exit status is 130 or 143 | no |
 
 The captures come from `hf_capture.py` (kept outside the repository with the weights and the images). The CPU tests are `tests/test_unlimited_svg_port.py`.

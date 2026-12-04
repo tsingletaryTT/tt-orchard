@@ -11,6 +11,9 @@ flip a token; the result reports the length of the common prefix and the first d
 Exit code 0 when `build_result` finds evidence: status 200, a capture and a reply of at least 8 ids (the chip test's 8 decode steps), the first 8 ids equal,
 non-empty text, token counts that agree with the ids returned, and the expected prompt length. A reply that stopped at `--max-tokens` (`finish_reason`
 "length") can still pass, because the check compares a prefix. It exits 1 otherwise, and `why` in the output says each reason.
+
+An older file at `--out` is moved to `<out>.previous` before anything runs (see `results.py`), and every way the run can end writes `--out`: an error anywhere (a
+missing file, a server that does not start, a refused connection) writes `crash` and a failing result and exits 2, so a file at `--out` always belongs to this run.
 """
 import argparse
 import base64
@@ -19,6 +22,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -28,6 +32,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "pkgsrc" / "runtime"))
 sys.path.insert(0, str(HERE.parents[1] / "pkgsrc" / "server"))
+
+import results  # noqa: E402
 
 
 class ServerThread:
@@ -115,6 +121,28 @@ def main(argv=None) -> int:
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--out")
     a = ap.parse_args(argv)
+    results.move_aside(a.out)                  # an older result must not stand for this run; see results.py
+    res = {}
+    return results.run_recorded(res, lambda: _run(a, res), a.out)
+
+
+def post_json(url, body: bytes, timeout):
+    """(status, parsed JSON or {}) of a POST. An HTTP error status is returned (it is not raised), so the verdict sees it; a body that is not JSON gives {}
+    (the verdict then fails on the reply's shape). A connection error is raised and ends up in `crash`."""
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            status, raw = r.status, r.read()
+    except urllib.error.HTTPError as exc:
+        status, raw = exc.code, exc.read()
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = {}
+    return status, parsed
+
+
+def _run(a, res) -> int:
     import cpu_decoder
     import unlimited_svg_asgi as S
     import unlimited_svg_encoder as E
@@ -136,23 +164,18 @@ def main(argv=None) -> int:
     sock.close()
     server = uvicorn.Server(uvicorn.Config(S.app, host="127.0.0.1", port=port, lifespan="off", log_level="warning"))
     st = ServerThread(server)
-    st.start()                                  # raises at once if the thread dies, or after the bound if the server never comes up
-    raw = Path(a.image).read_bytes()
-    body = json.dumps({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(raw).decode()}}]}],
-                       "max_tokens": a.max_tokens, "return_token_ids": True}).encode()
-    t = time.time()
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=7200) as r:
-            status, reply = r.status, json.loads(r.read())
+        st.start()                              # raises at once if the thread dies, or after the bound if the server never comes up
+        raw = Path(a.image).read_bytes()
+        body = json.dumps({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(raw).decode()}}]}],
+                           "max_tokens": a.max_tokens, "return_token_ids": True}).encode()
+        t = time.time()
+        status, reply = post_json(f"http://127.0.0.1:{port}/v1/chat/completions", body, 7200)
     finally:
         st.stop()
     wall = time.time() - t
-    res = build_result(status, reply, cap["ids"])
+    res.update(build_result(status, reply, cap["ids"]))
     res.update({"wall_s": round(wall, 1), "load_s": round(load_s, 1)})
-    if a.out:
-        Path(a.out).write_text(json.dumps(res) + "\n", encoding="utf-8")
-    print(json.dumps(res))
     return 0 if res["pass"] else 1
 
 

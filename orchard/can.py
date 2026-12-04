@@ -35,6 +35,7 @@ package scrub (orchard/scrub.py, `scrub_package`) and stage 7's refusal of any u
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -1221,16 +1222,31 @@ def boot_check(bundle, work, spec: Spec, *, env: dict | None = None, health_time
                port: int | None = None, install: bool = True, job_timeout: float = BOOT_REQUEST_TIMEOUT_S) -> dict:
     """Install a COPY of the staged bundle under `work`, serve it with the copy's own run.sh and test it. The staged directory is never
     installed into or served. `env` is the environment of both children (for a hardware run it carries the lease's TT_VISIBLE_DEVICES).
-    Returns the evidence; `passed` is true only if every check passed. A server that is still running is stopped on every path."""
+    Returns the evidence; `passed` is true only if every check passed. A server that is still running is stopped on every path.
+
+    Evidence from an earlier run never stands for this one: `boot-check.json` is moved to `boot-check.json.previous` before anything else, and an
+    exception while the check runs is written into the new evidence as a failed `crash` check. Only an interrupt (Ctrl-C) leaves no file at all."""
     work = Path(work).resolve()          # the server starts in the copy's directory, so a relative path would double up
     work.mkdir(parents=True, exist_ok=True)
+    old = work / "boot-check.json"
+    if old.exists() or old.is_symlink():
+        old.replace(work / "boot-check.json.previous")      # kept as evidence, but no longer at the path a reader takes for the result
+    evidence: dict = {"name": spec.name, "checks": {}, "passed": False}
+    try:
+        return _boot_check(bundle, work, spec, evidence, env=env, health_timeout=health_timeout, port=port, install=install, job_timeout=job_timeout)
+    except Exception as exc:  # noqa: BLE001 - recorded, so the evidence file exists and says the run failed
+        evidence["checks"]["crash"] = {"ok": False, "detail": f"{type(exc).__name__}: {str(exc)[:300]}"}
+        return _finish(work, evidence)
+
+
+def _boot_check(bundle, work: Path, spec: Spec, evidence: dict, *, env, health_timeout, port, install, job_timeout) -> dict:
+    """The body of `boot_check`; `evidence` is made by the caller so that it can record a crash with the checks made so far."""
     copy = work / "bundle"
     if not copy.exists():
         shutil.copytree(bundle, copy, symlinks=True)
     env = dict(os.environ if env is None else env)
     log_dir = work / "logs"
     log_dir.mkdir(exist_ok=True)
-    evidence: dict = {"name": spec.name, "checks": {}, "passed": False}
 
     def check(name: str, ok: bool, detail=None) -> bool:
         evidence["checks"][name] = {"ok": bool(ok), **({"detail": detail} if detail is not None else {})}
@@ -1257,7 +1273,7 @@ def boot_check(bundle, work, spec: Spec, *, env: dict | None = None, health_time
         while time.time() - t0 < health_timeout and proc.poll() is None:
             try:
                 healthy = _http("GET", f"{base}{spec.check.health_path}", timeout=5)[0] == 200
-            except (OSError, urllib.error.URLError):
+            except (OSError, urllib.error.URLError, http.client.HTTPException):      # a server that is still starting can drop the connection mid-reply
                 healthy = False
             if healthy:
                 break

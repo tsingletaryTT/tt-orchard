@@ -6,7 +6,8 @@
 
 The capture (`hf_capture.py`, kept outside the repository with the weights) holds `projector` (the linear projector's output as the Hugging Face model
 computed it), `embeds` (the decoder's prefill input after the merge) and `image_sha256` (the hash of the padded 2048 x 2048 pixels it was run on).
-This script runs the same image through `Encoder`, compares the three, and prints one JSON line with a verdict. Exit code 0 pass, 1 fail.
+This script runs the same image through `Encoder`, compares the three, and prints one JSON line with a verdict. Exit code 0 pass, 1 fail, 2 for an error. An older file at `--out` (and at `--save-embeds`) is moved to `.previous` first, and every way the run
+can end writes `--out` (an error writes `crash` and a failing verdict), so a file there always belongs to this run (see `results.py`).
 
 The capture is trusted input produced on this machine and is loaded with `weights_only=False` (it holds a string and tuples). The encoder itself
 reads only safetensors.
@@ -16,7 +17,6 @@ merge puts the rows where the Hugging Face merge puts them. What it does not sho
 """
 import argparse
 import hashlib
-import json
 import math
 import sys
 import time
@@ -24,7 +24,9 @@ from pathlib import Path
 
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pkgsrc" / "runtime"))
+import results  # noqa: E402
 
 # Thresholds. The reference is the Hugging Face bf16 CPU run. Both sides compute in bf16 but with a different op order (this module bounds the size of the
 # attention bias and never builds the whole 16,384 x 16,384 one), so bf16 rounding makes them differ. How much is bf16 noise: at 1,280 pixels, with the real
@@ -106,14 +108,20 @@ def main(argv=None) -> int:
     ap.add_argument("--threads", type=int)
     ap.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16",
                     help="float32 runs the same module in full precision, to show how much of a difference from the capture is bf16 noise (the verdict applies to bfloat16 only)")
-    ap.add_argument("--save-embeds", help="write the merged embeddings to this .pt file (for check_server.py --embeds)")
+    ap.add_argument("--save-embeds", help="write the merged embeddings to this .pt file (an older file there is moved to .previous first)")
     a = ap.parse_args(argv)
+    results.move_aside(a.out, a.save_embeds)    # an older result (or embeddings file) must not stand for this run; see results.py
+    res = {}
+    return results.run_recorded(res, lambda: _run(a, res), a.out)
+
+
+def _run(a, res) -> int:
     if a.threads:
         torch.set_num_threads(a.threads)
     import unlimited_svg_encoder as E
     from PIL import Image
     cap = torch.load(a.cap, weights_only=False)             # trusted: written on this machine by hf_capture.py
-    res = {"cap": Path(a.cap).name, "image": Path(a.image).name, "torch": torch.__version__, "threads": torch.get_num_threads()}
+    res.update({"cap": Path(a.cap).name, "image": Path(a.image).name, "torch": torch.__version__, "threads": torch.get_num_threads()})
     t = time.time()
     enc = E.Encoder.load(a.weights, a.tokenizer, dtype=getattr(torch, a.dtype))
     res["dtype"] = a.dtype
@@ -134,10 +142,6 @@ def main(argv=None) -> int:
                       "thresholds": {"projector_cos_min": PROJECTOR_COS_MIN, "embeds_cos_min": EMBEDS_COS_MIN}}
     if a.save_embeds:
         torch.save(emb, a.save_embeds)
-    line = json.dumps(res)
-    if a.out:
-        Path(a.out).write_text(line + "\n", encoding="utf-8")
-    print(line)
     return 0 if res["verdict"]["pass"] else 1
 
 

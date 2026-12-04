@@ -337,6 +337,16 @@ def _load_module(name):
     raise RuntimeError(f"{name}.py was not found next to this file or in the repository")
 
 
+def _close_after_failure(close):
+    """Close the device on the way out of a failed start-up. An error from the close is written to stderr and does not replace the error that caused
+    the failure (the caller re-raises that one), so the log names the cause first and then says the chip may still be open."""
+    try:
+        close()
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"serve: start-up failed and close_device then raised {type(exc).__name__}: {str(exc)[:200]}; the device may still be open, "
+                         "and the lease and any reset of the chip are the operator's\n")
+
+
 def startup(a):
     """Download the weights if needed, read the tokenizer and config, build the host encoder, open the chip and load the decoder.
     Returns a function that closes everything."""
@@ -367,13 +377,15 @@ def startup(a):
     try:
         # "sparse" is the mode that ran with this call sequence on a chip (PR 911): the device routes and only the six chosen experts of a layer are read.
         dec = port_mod.UnlimitedSVGPort(dev, str(weights[0]), max_len=a["max_len"], moe_decode="sparse", log=lambda *_: None)
+        STATE["decoder"] = dec
+        # The ready line is inside the try: a closed stdout (BrokenPipeError) here would otherwise leave the chip open with no one to close it.
+        print(json.dumps({"event": "ready", "model": MODEL_ID, "chips": 1, "mesh": "1x1", "max_len": a["max_len"], "encoder_load_seconds": round(enc_s, 1),
+                          "decoder_load_seconds": round(time.time() - t0, 1), "decoding": "greedy", "moe_decode": "sparse", "traced": True,
+                          "trace_region_mb": a["trace_region_mb"], "limits": STATE["limits"]}), flush=True)
     except BaseException:
-        ttnn.close_device(dev)
+        STATE.pop("decoder", None)
+        _close_after_failure(lambda: ttnn.close_device(dev))
         raise
-    STATE["decoder"] = dec
-    print(json.dumps({"event": "ready", "model": MODEL_ID, "chips": 1, "mesh": "1x1", "max_len": a["max_len"], "encoder_load_seconds": round(enc_s, 1),
-                      "decoder_load_seconds": round(time.time() - t0, 1), "decoding": "greedy", "moe_decode": "sparse", "traced": True,
-                      "trace_region_mb": a["trace_region_mb"], "limits": STATE["limits"]}), flush=True)
 
     def close():
         ttnn.close_device(dev)
@@ -894,7 +906,13 @@ async def app(scope, receive, send):
             elif msg["type"] == "lifespan.shutdown":
                 closed = True
                 if close:
-                    closed = await asyncio.get_running_loop().run_in_executor(None, _close_when_idle, close)
+                    try:
+                        closed = await asyncio.get_running_loop().run_in_executor(None, _close_when_idle, close)
+                    except Exception as exc:  # noqa: BLE001  a close that raises is a failed shutdown, said in the lifespan protocol and in the log
+                        sys.stderr.write(f"serve: shutdown failed: close_device raised {type(exc).__name__}: {str(exc)[:200]}; the device may still be open, "
+                                         "and the lease and any reset of the chip are the operator's\n")
+                        await send({"type": "lifespan.shutdown.failed", "message": f"close_device raised {type(exc).__name__}: {str(exc)[:200]}"})
+                        return
                 if closed:
                     await send({"type": "lifespan.shutdown.complete"})
                 else:

@@ -12,12 +12,13 @@ Two pixel pipelines are compared. Both start from the same prepared 2048 x 2048 
   float32     the code in the repository now (`to_tensor` keeps float32 and the caller casts once);
   bf16-early  the code before review round 1 of PR 913 (`to_tensor` cast to bfloat16 itself), reproduced below.
 
+An older file at `--out` is moved to `<out>.previous` first, and an error writes `crash` into `--out` (exit 2), so a file there belongs to this run (`results.py`).
+
 Without --weights only the image stages run, so the figures hold the image alone. With --weights the encoder runs too and the figures include it.
 The stages, in order: `decode` (the server's own `open_checked_image`, with the server's limits), `prepare` (`prepare_image`: EXIF, alpha, resize and pad
 to 2048), `pixels` (the tensor the encoder receives), `encode` (the tower and the merge; only with --weights).
 """
 import argparse
-import json
 import os
 import sys
 import time
@@ -26,9 +27,11 @@ from pathlib import Path
 import torch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "pkgsrc" / "runtime"))
 sys.path.insert(0, str(ROOT / "pkgsrc" / "server"))
 
+import results  # noqa: E402
 import unlimited_svg_encoder as enc  # noqa: E402
 
 
@@ -90,7 +93,7 @@ class Stage:
         return False
 
 
-def main() -> int:
+def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", required=True)
     ap.add_argument("--pipeline", choices=("float32", "bf16-early"), required=True)
@@ -101,7 +104,13 @@ def main() -> int:
     ap.add_argument("--max-pixels", type=int, default=None, help="the server's UNLIMITED_SVG_MAX_PIXELS (default: the server's own default)")
     ap.add_argument("--max-side", type=int, default=None)
     ap.add_argument("--out")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
+    results.move_aside(a.out)                  # an older result must not stand for this run; see results.py
+    out = {}
+    return results.run_recorded(out, lambda: _run(a, out), a.out, indent=1)
+
+
+def _run(a, out) -> int:
     torch.set_num_threads(a.threads)
     import unlimited_svg_asgi as srv
 
@@ -111,8 +120,8 @@ def main() -> int:
     if a.max_side:
         env["UNLIMITED_SVG_MAX_SIDE"] = str(a.max_side)
     lim = srv.settings(env)
-    out = {"pipeline": a.pipeline, "image": os.path.basename(a.image), "image_bytes": os.path.getsize(a.image), "limits": {k: lim[k] for k in ("max_pixels", "max_side", "max_image_bytes")},
-           "threads": a.threads, "encoder_dtype": a.dtype, "torch": torch.__version__, "loadavg_at_start": list(os.getloadavg()), "rss_at_start_mb": round(status_kb("VmRSS") / 1024, 1)}
+    out.update({"pipeline": a.pipeline, "image": os.path.basename(a.image), "image_bytes": os.path.getsize(a.image), "limits": {k: lim[k] for k in ("max_pixels", "max_side", "max_image_bytes")},
+           "threads": a.threads, "encoder_dtype": a.dtype, "torch": torch.__version__, "loadavg_at_start": list(os.getloadavg()), "rss_at_start_mb": round(status_kb("VmRSS") / 1024, 1)})
     encoder = None
     if a.weights:
         t0 = time.time()
@@ -143,10 +152,6 @@ def main() -> int:
     peaks = [out[k]["peak_rss_mb"] for k in ("decode", "prepare", "pixels", "encode") if k in out] + [out.get("weights_loaded", {}).get("peak_rss_mb", 0.0)]
     out["peak_rss_process_mb"] = max(peaks)
     out["loadavg_at_end"] = list(os.getloadavg())
-    text = json.dumps(out, indent=1)
-    if a.out:
-        Path(a.out).write_text(text + "\n")
-    print(text)
     return 0
 
 
