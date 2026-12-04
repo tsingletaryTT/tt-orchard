@@ -166,16 +166,56 @@ def test_main_refuses_a_non_integer_decode_step_count(cli):
     assert code == 2 and opened == 0 and res is None                      # argparse's own refusal
 
 
-def test_a_stale_result_file_is_removed_at_the_start(cli):
-    cli.out.write_text('{"verdict": {"pass": true, "reasons": []}}')
+PASS_JSON = b'{"verdict": {"pass": true, "reasons": []}, "evidence": "kept"}'
+
+
+def previous(cli):
+    return cli.out.with_name(cli.out.name + ".previous")
+
+
+@pytest.mark.parametrize("flags", [["--help"], ["-h"], ["--layers", "1", "--help"]])
+def test_asking_for_help_leaves_an_existing_result_untouched(cli, flags):
+    cli.out.write_bytes(PASS_JSON)
+    code, res, opened = cli(*flags)
+    assert code == 0 and opened == 0
+    assert cli.out.read_bytes() == PASS_JSON and not previous(cli).exists()
+
+
+@pytest.mark.parametrize("flags", [["--layers", "1", "--decode-steps", "1.5"], ["--layers", "x"], ["--decod-steps", "2"], ["--router", "nope"],
+                                   ["--layers", "1", "--no-such-flag"]])
+def test_a_usage_error_leaves_an_existing_result_untouched(cli, flags):
+    cli.out.write_bytes(PASS_JSON)
+    code, res, opened = cli(*flags)
+    assert code == 2 and opened == 0                                       # argparse's own refusal, before anything else
+    assert cli.out.read_bytes() == PASS_JSON and not previous(cli).exists()
+
+
+def test_a_successful_parse_moves_an_existing_result_to_dot_previous(cli):
+    cli.out.write_bytes(PASS_JSON)
+    code, res, opened = cli("--layers", "1")                               # the weights file is missing, so the run itself crashes
+    assert previous(cli).read_bytes() == PASS_JSON                         # the evidence is kept
+    assert code == 2 and res["verdict"]["pass"] is False                   # and what stands at --out is this run's result
+
+
+def test_an_older_dot_previous_is_replaced(cli):
+    previous(cli).write_bytes(b"older still")
+    cli.out.write_bytes(PASS_JSON)
+    cli("--layers", "1")
+    assert previous(cli).read_bytes() == PASS_JSON
+
+
+def test_a_refusal_after_parsing_has_already_moved_the_old_result_and_leaves_no_pass_at_out(cli):
+    """Documented order: the old result is moved aside as soon as the arguments have parsed, before the value checks (decode steps below 1)."""
+    cli.out.write_bytes(PASS_JSON)
     code, res, opened = cli("--layers", "1", "--decode-steps", "-1")
-    assert not cli.out.exists()                                            # an old pass cannot stand for this run
+    assert isinstance(code, str) and "decode-steps" in code and opened == 0
+    assert not cli.out.exists()                                            # no old pass can be read as this run's result
+    assert previous(cli).read_bytes() == PASS_JSON                         # and the evidence is kept
 
 
-def test_a_stale_result_file_is_removed_even_when_argparse_refuses_the_arguments(cli):
-    cli.out.write_text('{"verdict": {"pass": true, "reasons": []}}')
-    code, res, opened = cli("--layers", "1", "--decode-steps", "1.5")
-    assert code == 2 and not cli.out.exists()
+def test_a_missing_result_file_is_fine(cli):
+    code, res, opened = cli("--layers", "1")
+    assert code == 2 and not previous(cli).exists()
 
 
 def test_a_stale_pass_is_replaced_by_this_runs_crash(cli):
