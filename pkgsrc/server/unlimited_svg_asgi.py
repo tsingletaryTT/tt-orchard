@@ -370,13 +370,26 @@ def _deliver_startup(hand, close):
 
 
 def _abandon_startup(hand):
-    """Called when the lifespan task is cancelled while the start-up runs. A start-up that has already delivered its close function is closed now;
-    one that is still running will see `cancelled` and close itself."""
+    """Called when the lifespan task is cancelled while the start-up runs. Returns the close function of a start-up that had already delivered it
+    (the caller closes the device, off the event loop; see `_finish_in_executor`), or None when the start-up is still running and will see `cancelled`
+    and close itself. Takes the lock only to flip the flag, so it does not block."""
     with hand.lock:
         hand.cancelled = True
         close, hand.closer = hand.closer, None
-    if close is not None:
-        _close_after_failure(close)
+    return close
+
+
+async def _finish_in_executor(fn, *args):
+    """Run `fn(*args)` in the default executor and wait for it to end, through any number of cancels of the awaiting task: the job is shielded, so a
+    cancel does not abandon it, and the wait goes on. The event loop is never blocked: the slot wait and the close of a cancelled lifespan run in the
+    thread. The caller re-raises its own CancelledError afterwards."""
+    fut = asyncio.get_running_loop().run_in_executor(None, fn, *args)
+    while True:
+        try:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            if fut.done():
+                return fut.result()
 
 
 def _startup_thread(a, hand):
@@ -939,7 +952,10 @@ async def app(scope, receive, send):
                     try:
                         close = await asyncio.get_running_loop().run_in_executor(None, _startup_thread, settings(), hand)
                     except asyncio.CancelledError:
-                        _abandon_startup(hand)          # the thread goes on; whichever side is second closes the device (see _StartupHandoff)
+                        # the thread goes on; whichever side is second closes the device (see _StartupHandoff)
+                        delivered = _abandon_startup(hand)
+                        if delivered is not None:
+                            await _finish_in_executor(_close_after_failure, delivered)
                         raise
                     except BaseException as exc:  # noqa: BLE001
                         sys.stderr.write(f"serve: start-up failed: {type(exc).__name__}: {exc}\n")
@@ -968,7 +984,8 @@ async def app(scope, receive, send):
             if close is not None and not shutting_down:
                 sys.stderr.write("serve: the lifespan task was cancelled, closing the device\n")
                 try:
-                    _close_when_idle(close)
+                    # In the executor, so that a request that still holds the slot can run its own clean-up (which needs this loop) and release it.
+                    await _finish_in_executor(_close_when_idle, close)
                 except Exception as exc:  # noqa: BLE001
                     sys.stderr.write(f"serve: close_device raised {type(exc).__name__}: {str(exc)[:200]}; the device may still be open\n")
             raise

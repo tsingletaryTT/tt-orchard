@@ -1806,22 +1806,54 @@ def test_a_start_up_cancelled_while_the_port_builds_closes_the_device_it_opened_
     S.STATE.clear()
 
 
-def test_a_start_up_that_finished_just_before_the_cancel_is_closed_by_the_cancel(monkeypatch):
-    """The other order: the thread has already delivered its close function when the cancel arrives."""
-    closed = []
+def test_the_cancel_takes_the_close_function_of_a_start_up_that_had_already_delivered_it_once():
+    """The other order: the thread has already delivered its close function when the cancel arrives. The cancel hands it to the caller, which closes it."""
+    close = lambda: None  # noqa: E731
     hand = S._StartupHandoff()
-    assert S._deliver_startup(hand, lambda: closed.append("c")) is not None
-    S._abandon_startup(hand)
-    S._abandon_startup(hand)                                        # a second cancel does nothing more
-    assert closed == ["c"]
+    assert S._deliver_startup(hand, close) is close
+    assert S._abandon_startup(hand) is close
+    assert S._abandon_startup(hand) is None                         # a second cancel has nothing to close
 
 
 def test_a_start_up_that_ends_after_the_cancel_closes_its_own_device(monkeypatch):
     closed = []
     hand = S._StartupHandoff()
-    S._abandon_startup(hand)                                        # the cancel came first
+    assert S._abandon_startup(hand) is None                         # the cancel came first: nothing delivered yet
     assert S._deliver_startup(hand, lambda: closed.append("c")) is None
     assert closed == ["c"]
+
+
+def test_a_start_up_that_finished_just_before_the_cancel_is_closed_off_the_event_loop_once(monkeypatch):
+    """The loop is held while the thread finishes, so the cancel reaches the task with the close function already delivered."""
+    closed, built, hold, loop_thread = [], threading.Event(), threading.Event(), []
+
+    def start(a):
+        built.set()
+        hold.wait(5)                                                # the thread waits until the test has the loop blocked
+        return lambda: closed.append(threading.current_thread() is loop_thread[0])
+    monkeypatch.setattr(S, "startup", start)
+
+    async def go():
+        loop_thread.append(threading.current_thread())
+        inbox = asyncio.Queue()
+
+        async def receive():
+            return await inbox.get()
+
+        async def send(msg):
+            pass
+        life = asyncio.ensure_future(S.app({"type": "lifespan"}, receive, send))
+        await inbox.put({"type": "lifespan.startup"})
+        await asyncio.sleep(0.05)                                   # the task is waiting for the thread
+        assert built.wait(5)
+        hold.set()
+        time.sleep(0.3)                                             # blocks the loop: the thread finishes and delivers, the task has not resumed
+        life.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await life
+        await asyncio.sleep(0.2)
+    run_in_own_loop(go)
+    assert closed == [False], closed                                # closed once, and not on the event loop's thread
 
 
 def test_a_start_up_that_is_not_cancelled_hands_its_close_function_to_the_lifespan_and_shutdown_closes_once(monkeypatch):
@@ -1886,3 +1918,96 @@ def test_a_lifespan_cancelled_during_shutdown_does_not_close_the_device_a_second
         await asyncio.sleep(0.3)
     run_in_own_loop(go)
     assert closed == ["c"], closed
+
+
+# ---- the cancelled lifespan must not block the event loop (review of PR 913, round 14) ---------------------------------------------------
+
+def _cancel_with_a_request_running(monkeypatch, *, wait_s, cancels=1, release_after=None):
+    """The lifespan is cancelled while a request holds the slot (its worker thread is held on a gate). Returns what the test needs to judge it."""
+    monkeypatch.setattr(S, "CLOSE_WAIT_S", wait_s)
+    gate, started, closed, out = threading.Event(), threading.Event(), [], {}
+
+    class Held(Script):
+        def decode_static(self, token, traced=False):
+            started.set()
+            gate.wait(30)
+            return super().decode_static(token, traced)
+    monkeypatch.setattr(S, "startup", lambda a: (lambda: closed.append("closed")))
+
+    async def go():
+        inbox, sent, ticks = asyncio.Queue(), [], [0]
+
+        async def receive():
+            return await inbox.get()
+
+        async def send(msg):
+            sent.append(msg["type"])
+
+        gaps = [0.0]
+
+        async def ticker():
+            last = time.monotonic()
+            while True:
+                ticks[0] += 1
+                await asyncio.sleep(0.01)
+                now = time.monotonic()
+                gaps[0] = max(gaps[0], now - last)           # the longest time the loop went without running this coroutine
+                last = now
+        life = asyncio.ensure_future(S.app({"type": "lifespan"}, receive, send))
+        await inbox.put({"type": "lifespan.startup"})
+        for _ in range(200):
+            if "lifespan.startup.complete" in sent:
+                break
+            await asyncio.sleep(0.02)
+        S.STATE["decoder"] = Held(S.STATE["decoder"].ids if S.STATE.get("decoder") else [])
+        req = _Call(ask())
+        while not started.is_set():
+            await asyncio.sleep(0.02)
+        tick = asyncio.ensure_future(ticker())
+        for _ in range(cancels):
+            life.cancel()
+            await asyncio.sleep(0.1)
+        before = ticks[0]
+        out["pending_during_wait"] = not life.done()
+        await asyncio.sleep(0.6)
+        out["ticks_during_wait"] = ticks[0] - before
+        out["max_gap"] = gaps[0]
+        out["closed_during_wait"] = list(closed)
+        if release_after:
+            gate.set()
+            out["request_status"] = await req.finish()
+        try:
+            await asyncio.wait_for(life, 20)
+        except asyncio.CancelledError:
+            out["life_cancelled"] = True
+        if not release_after:
+            gate.set()
+            await req.finish()
+        tick.cancel()
+        out["closed"] = list(closed)
+        out["slot_free"] = slot_is_free()
+    try:
+        run_in_own_loop(go, timeout=40)
+    finally:
+        gate.set()
+    return out
+
+
+def test_a_lifespan_cancelled_while_a_request_runs_keeps_the_loop_alive_and_closes_once_when_the_request_ends(server, monkeypatch):
+    out = _cancel_with_a_request_running(monkeypatch, wait_s=5, release_after=True)
+    assert out["max_gap"] < 0.4, f"the event loop was blocked for {out['max_gap']:.2f} s"
+    assert out["ticks_during_wait"] >= 20 and out["pending_during_wait"] and out["closed_during_wait"] == []
+    assert out["request_status"] == 200 and out["life_cancelled"] and out["slot_free"]
+    assert out["closed"] == ["closed"], out
+
+
+def test_a_second_cancel_of_the_lifespan_does_not_stop_the_wait_and_the_close_still_happens_once(server, monkeypatch):
+    out = _cancel_with_a_request_running(monkeypatch, wait_s=5, cancels=3, release_after=True)
+    assert out["max_gap"] < 0.4 and out["ticks_during_wait"] >= 20 and out["closed"] == ["closed"], out
+
+
+def test_a_request_that_never_ends_gives_a_timeout_message_no_close_and_a_loop_that_never_blocked(server, monkeypatch, capsys):
+    out = _cancel_with_a_request_running(monkeypatch, wait_s=0.8, release_after=False)
+    assert out["max_gap"] < 0.4, f"the event loop was blocked for {out['max_gap']:.2f} s"
+    assert out["ticks_during_wait"] >= 20 and out["life_cancelled"] and out["closed"] == [], out
+    assert "shutdown timeout" in capsys.readouterr().err
