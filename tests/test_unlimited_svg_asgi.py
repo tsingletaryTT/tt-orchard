@@ -429,6 +429,176 @@ def test_a_stream_has_no_token_ids_unless_asked(server):
     assert all("token_ids" not in ch for e in sse_events(raw) for ch in e["choices"])
 
 
+# ---- cancelling a request (the task is cancelled, as a server does on shutdown or a dropped connection) ---------------------------------
+
+def run_in_own_loop(make_coro, timeout=25):
+    """Run a coroutine on its own event loop in a thread, and fail instead of hanging when it does not finish (a cleanup that waits for ever
+    cannot be cancelled by `wait_for` either). On a hang the slot is freed so that later tests are not poisoned."""
+    out = {}
+
+    def target():
+        try:
+            out["value"] = asyncio.run(make_coro())
+        except BaseException as exc:  # noqa: BLE001
+            out["error"] = exc
+
+    th = threading.Thread(target=target, daemon=True)
+    th.start()
+    th.join(timeout)
+    if th.is_alive():
+        if S.LOCK.locked():
+            S.LOCK.release()
+        pytest.fail(f"the request did not finish within {timeout} s after it was cancelled (cleanup is waiting for ever)")
+    if "error" in out:
+        raise out["error"]
+    return out["value"]
+
+
+class _Call:
+    """One request to the ASGI app on the running loop."""
+    def __init__(self, body, *, open_ended=False):
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.inbox, self.sent = asyncio.Queue(), []
+        self.inbox.put_nowait({"type": "http.request", "body": raw, "more_body": open_ended})
+        self.task = asyncio.ensure_future(S.app({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}, self._receive, self._send))
+
+    async def _receive(self):
+        return await self.inbox.get()
+
+    async def _send(self, msg):
+        self.sent.append(msg)
+
+    @property
+    def status(self):
+        return next((m["status"] for m in self.sent if m["type"] == "http.response.start"), None)
+
+    async def finish(self, timeout=20):
+        await asyncio.wait_for(asyncio.shield(self.task), timeout)
+        return self.status
+
+
+async def _cancel_and_check(call, then=None, second=None):
+    call.task.cancel()
+    if then:
+        then()
+    done, _ = await asyncio.wait({call.task}, timeout=15)
+    assert call.task in done, "the cancelled request never finished"
+    assert slot_is_free()
+    again = _Call(second if second is not None else ask())                                  # the server must still serve
+    assert await again.finish() == 200
+
+
+def test_cancelling_a_request_whose_worker_is_still_queued_frees_the_slot(server):
+    """Copilot, PR 913, round 3: cancelling the awaiting task cancelled the executor job while it was still queued, so `call()` never ran, `done`
+    never resolved and the cleanup waited for ever with the slot locked (every later request got 503). Here the executor has one thread and it is busy."""
+    from concurrent.futures import ThreadPoolExecutor
+    gate = threading.Event()
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        blocker = loop.run_in_executor(None, gate.wait, 30)                 # takes the only worker
+        call = _Call(ask())
+        await asyncio.sleep(0.4)                                             # the request is now waiting for its preparation job to start
+        assert not slot_is_free() and server.enc.seen == []
+        await _cancel_and_check_queued(call, loop, blocker)
+
+    async def _cancel_and_check_queued(call, loop, blocker):
+        call.task.cancel()
+        await asyncio.sleep(0.1)
+        gate.set()
+        await blocker
+        done, _ = await asyncio.wait({call.task}, timeout=15)
+        assert call.task in done, "the cancelled request never finished"
+        assert slot_is_free()
+        assert len(server.enc.seen) == 0                                     # a job that was cancelled before it started does no work
+        second = _Call(ask())
+        assert await second.finish() == 200
+
+    try:
+        run_in_own_loop(go)
+    finally:
+        gate.set()
+
+
+def test_cancelling_during_the_body_read_frees_the_slot(server):
+    async def go():
+        call = _Call(b'{"messages', open_ended=True)
+        await asyncio.sleep(0.3)
+        assert not slot_is_free()
+        await _cancel_and_check(call)
+
+    run_in_own_loop(go)
+
+
+def test_cancelling_during_the_image_preparation_frees_the_slot(server):
+    S.STATE["encoder"] = StubEncoder(delay=0.8)
+
+    async def go():
+        call = _Call(ask())
+        await asyncio.sleep(0.3)                                             # the encoder is running in its thread
+        await _cancel_and_check(call)
+
+    run_in_own_loop(go)
+    assert server.dec.prefills == 1                                          # only the second request reached the decoder
+
+
+class _SlowScript(Script):
+    steps = 0                                                                # every decode step of every request
+
+    def decode(self, token):
+        _SlowScript.steps += 1
+        time.sleep(0.05)
+        return super().decode(token)
+
+
+def test_cancelling_during_generation_stops_it_and_frees_the_slot(server):
+    _SlowScript.steps = 0
+    slow = _SlowScript(server.tok.encode("<svg>" + "x" * 400 + "</svg>").ids)
+    S.STATE["decoder"] = slow
+
+    async def go():
+        call = _Call(ask(max_tokens=400))
+        await asyncio.sleep(0.6)
+        assert _SlowScript.steps > 0                                         # generating
+        await _cancel_and_check(call, second=ask(max_tokens=2))
+
+    run_in_own_loop(go)
+    assert _SlowScript.steps < 60                                            # the cancelled request stopped (it had 400 steps, about 20 s, to go)
+
+
+def test_cancelling_a_stream_during_generation_frees_the_slot(server):
+    _SlowScript.steps = 0
+    slow = _SlowScript(server.tok.encode("<svg>" + "x" * 400 + "</svg>").ids)
+    S.STATE["decoder"] = slow
+
+    async def go():
+        call = _Call(ask(stream=True, max_tokens=400))
+        await asyncio.sleep(0.6)
+        assert any(m["type"] == "http.response.body" and m.get("body") for m in call.sent)
+        await _cancel_and_check(call, second=ask(max_tokens=2))
+
+    run_in_own_loop(go)
+    assert _SlowScript.steps < 60
+
+
+def test_a_job_cancelled_before_it_starts_does_no_decoder_work(server):
+    """`generate` looks at the cancellation flag before it resets and prefills, so a queued job for a request that is gone costs nothing."""
+    gone = threading.Event()
+    gone.set()
+    r = {"max_tokens": 5, "return_token_ids": False}
+    assert list(S.generate(torch.zeros(1060, 8, dtype=torch.bfloat16), r, {}, gone)) == []
+    assert server.dec.resets == 0 and server.dec.prefills == 0
+
+
+def test_a_preparation_cancelled_before_it_starts_does_not_run_the_encoder(server):
+    gone = threading.Event()
+    gone.set()
+    with pytest.raises(S.RequestError, match="cancelled"):
+        S.prepare({"image_url": data_url(png())}, gone)
+    assert server.enc.seen == []
+
+
 # ---- the request validator --------------------------------------------------------------------------------------------------
 
 GOOD = data_url(png())

@@ -38,15 +38,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pkgsrc" / "runtime
 # pre-layer-norm and swapped projector inputs gave 0.969, 0.346, 0.482 and 0.085). It cannot see a resize of a position table with the wrong kernel (0.9989
 # for CLIP, 0.9967 for SAM on the shapes image), which is inside the bf16 noise; unit tests pin those kernels, and the fp32 comparison with the repository's
 # layers is the evidence that the layers are the same. The row check and the image hash catch a wrong merge layout and a wrong pad colour.
+# Magnitude. The cosine ignores a positive scale factor: a projector output doubled, or halved, still gives a cosine of 1.0 against an equal-norm reference (Copilot, PR 913,
+# round 3; doubling only the 1,024 projector rows gives a merged cosine of 0.9958). Two more bounds, on the same two tensors:
+#   - relative error, norm(mine - ref) / norm(ref), at most 0.10. Measured on the four captures: 0.0254 (shapes), 0.0353 (chart), 0.0455 (icon), 0.0574 (flow), the same for
+#     the merged embeddings. The largest is about 57 percent of the ceiling; the module's own bf16 against float32 difference at 1,280 pixels was 0.072, also below it.
+#   - norm ratio, norm(mine) / norm(ref), within 1 +/- 0.02. Measured: 1.0007, 0.9989, 0.9999, 0.9999 (projector), so the largest departure is 0.0011, about 5 percent of the band.
+#     This bound is the sharp one for a gain error: a gain of 1.03 has a relative error of only about 0.03, inside the first bound, and a norm ratio of 1.03, outside the second.
+# Scaled by 2 gives a relative error of 1.0 and a norm ratio of 2.0; scaled by 0.5 gives 0.5 and 0.5. Both fail both bounds. These tolerances were chosen after the four
+# measurements above, with wide room on each side, and they do not detect a change of the output by less than 2 percent in norm.
 PROJECTOR_COS_MIN = 0.995
 EMBEDS_COS_MIN = 0.995
+REL_MAX = 0.10
+NORM_RATIO_BAND = 0.02
 EXACT_ROWS = "BOS, newline rows, separator and the two text rows"
 
 
 def cmp(a: torch.Tensor, b: torch.Tensor) -> dict:
     a2, b2 = a.double().flatten(), b.double().flatten()
     return {"cos": float(torch.nn.functional.cosine_similarity(a2, b2, dim=0)), "rel": float((a2 - b2).norm() / b2.norm()),
-            "maxabs": float((a2 - b2).abs().max()), "bit_equal": bool(torch.equal(a, b)), "shape": list(a.shape)}
+            "maxabs": float((a2 - b2).abs().max()), "norm_ratio": float(a2.norm() / b2.norm()), "bit_equal": bool(torch.equal(a, b)), "shape": list(a.shape)}
 
 
 def structure(emb: torch.Tensor, ref: torch.Tensor) -> dict:
@@ -67,11 +77,16 @@ def compute_verdict(res: dict) -> list:
         if not isinstance(m, dict):
             why.append(f"{key} was not compared")
             continue
-        vals = [m.get(k) for k in ("cos", "rel", "maxabs")]
+        vals = [m.get(k) for k in ("cos", "rel", "maxabs", "norm_ratio")]
         if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in vals):
-            why.append(f"{key} has a non-finite metric {vals}")
-        elif m["cos"] < floor:
+            why.append(f"{key} has a non-finite or missing metric {vals}")
+            continue
+        if m["cos"] < floor:
             why.append(f"{key} cosine {m['cos']:.6f} < {floor}")
+        if m["rel"] > REL_MAX:
+            why.append(f"{key} relative error {m['rel']:.4f} > {REL_MAX}")
+        if abs(m["norm_ratio"] - 1.0) > NORM_RATIO_BAND:
+            why.append(f"{key} norm ratio {m['norm_ratio']:.4f} is outside 1 +/- {NORM_RATIO_BAND}")
     if res.get("embeds", {}).get("shape") != [1060, 1280]:
         why.append(f"embeds shape {res.get('embeds', {}).get('shape')} is not [1060, 1280]")
     if res.get("projector", {}).get("shape") != [1, 1024, 1280]:

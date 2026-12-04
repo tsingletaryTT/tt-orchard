@@ -335,9 +335,12 @@ def startup(a):
     return close
 
 
-def prepare(r):
+def prepare(r, cancelled=None):
     """The worker-thread part before decoding: decode the image under the limits, then run the host encoder. Returns the prefill embeddings.
-    Raises RequestError for a bad image (before any streamed byte is sent)."""
+    Raises RequestError for a bad image (before any streamed byte is sent), or when `cancelled` is already set (the request is gone before its job
+    started, so the encoder, which takes about a minute, is not run for nobody)."""
+    if cancelled is not None and cancelled.is_set():
+        raise RequestError("the request was cancelled before its image was prepared")
     lim = _limits()
     t0 = time.time()
     raw, fmt = decode_data_url(r["image_url"], lim["max_image_bytes"])
@@ -381,6 +384,8 @@ class _Pieces:
 
 def generate(embeds, r, timings, cancelled=None):
     """Yield (text piece, finish reason or None). Fills `timings`. Stops on the end token, the token budget or the context limit. Greedy."""
+    if cancelled is not None and cancelled.is_set():       # a job that was queued for a request that is gone does no decoder work
+        return
     dec, tok = STATE["decoder"], STATE["tok"]
     n_prompt = int(embeds.shape[0])
     limit = min(r["max_tokens"], STATE["max_len"] - n_prompt)
@@ -437,7 +442,11 @@ def _run_in_thread(loop, fn, *args):
                 loop.call_soon_threadsafe(_set_done, done)
             except RuntimeError:        # the loop is already closed
                 pass
-    return loop.run_in_executor(None, call), done
+    fut = loop.run_in_executor(None, call)
+    # Shielded: cancelling the task that awaits the result must not cancel the executor job. A job cancelled while it is still queued never runs
+    # `call()`, so `done` would never resolve and the cleanup (which waits on `done`) would wait for ever with the single request slot locked.
+    fut.add_done_callback(lambda f: f.cancelled() or f.exception())       # an error nobody awaits any more is not reported as "never retrieved"
+    return asyncio.shield(fut), done
 
 
 async def _wait_done(done):
@@ -555,15 +564,17 @@ async def _prepare_in_thread(loop, receive, r):
     """Run `prepare` in a worker thread while watching for a client that leaves. Returns (embeds or None, error message or None, client_left).
     The slot is held by the caller and is released by the caller when this returns no embeds."""
     left = []
+    gone = threading.Event()                    # set when the client leaves or this task is cancelled; a job that has not started then does nothing
 
     async def watch():
         while True:
             if (await receive())["type"] == "http.disconnect":
                 left.append(True)
+                gone.set()
                 return
 
     watcher = asyncio.ensure_future(watch())
-    worker, done = _run_in_thread(loop, prepare, r)
+    worker, done = _run_in_thread(loop, prepare, r, gone)
     try:
         embeds = await worker
         return embeds, None, bool(left)
@@ -573,6 +584,7 @@ async def _prepare_in_thread(loop, receive, r):
         sys.stderr.write(f"serve: image preparation failed: {type(exc).__name__}: {exc}\n")
         return None, "", bool(left)
     finally:
+        gone.set()
         watcher.cancel()
         await _wait_done(done)
 
